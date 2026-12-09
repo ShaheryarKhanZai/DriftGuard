@@ -1,7 +1,7 @@
 fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
-pydantic>=2.6
+pydantic>=2.14.4
 pandas>=2.0
 pyarrow>=14.0
 openpyxl>=3.1
