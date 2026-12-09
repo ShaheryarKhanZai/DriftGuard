@@ -12,7 +12,7 @@ numpy>=1.26
 scipy>=1.11
 scikit-learn>=1.3
 torch>=2.1
-matplotlib>=3.8
+matplotlib>=3.11.2
 # optional, improve drift model quality (see models/drift_models/README.md)
 # transformers  torchvision  tensorflow_hub  soundfile  librosa  vaderSentiment  langdetect  jsonschema  tqdm
 # tests
