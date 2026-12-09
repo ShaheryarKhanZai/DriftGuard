@@ -1,5 +1,5 @@
 # Training / processing image for the CT pipeline (also used for batch evaluation). SageMaker runs: docker run <image> train
-FROM pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+FROM pytorch/pytorch:2.5.1-cuda12.1-cudnn9-runtime
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/program PIPELINE_CONFIG=/opt/program/config/pipeline.yaml
 WORKDIR /opt/program
 COPY requirements.txt requirements-train.txt ./
