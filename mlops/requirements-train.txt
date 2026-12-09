@@ -1,6 +1,6 @@
 -r requirements.txt
 # Training and batch prediction (GPU image). Pin and test upgrades in the dev pipeline first.
-torch>=2.3
+torch>=2.15.0
 transformers>=4.46,<5
 peft>=0.13,<1
 accelerate>=1.0,<2
