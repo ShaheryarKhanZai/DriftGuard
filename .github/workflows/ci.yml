@@ -150,14 +150,32 @@ jobs:
           cache-to: type=gha,mode=max,scope=frontend
       - name: Image scan (backend)
         uses: aquasecurity/trivy-action@0.28.0
-        with: { image-ref: "driftguard-backend:ci", severity: "CRITICAL,HIGH", ignore-unfixed: true, exit-code: "1" }
+        with:
+          {
+            image-ref: "driftguard-backend:ci",
+            severity: "CRITICAL,HIGH",
+            ignore-unfixed: true,
+            exit-code: "1",
+          }
       - name: Image scan (frontend)
         uses: aquasecurity/trivy-action@0.28.0
-        with: { image-ref: "driftguard-frontend:ci", severity: "CRITICAL,HIGH", ignore-unfixed: true, exit-code: "1" }
+        with:
+          {
+            image-ref: "driftguard-frontend:ci",
+            severity: "CRITICAL,HIGH",
+            ignore-unfixed: true,
+            exit-code: "1",
+          }
       - name: Container starts and answers health checks
         run: |
+          run: |
           docker run -d --name be -p 8000:8000 -e APP_VERSION=ci driftguard-backend:ci
-          for i in $(seq 1 30); do curl -fsS localhost:8000/api/health && break || sleep 2; done
+          for _ in $(seq 1 30); do
+            if curl -fsS localhost:8000/api/health; then
+              break
+            fi
+            sleep 2
+          done
           curl -fsS localhost:8000/api/health | grep -q '"version":"ci"'
       - name: ML images build (only when mlops changed; not pushed)
         if: needs.changes.outputs.mlops == 'true'
@@ -192,7 +210,17 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [lint, actionlint, backend, frontend, mlops, docker, secrets-and-deps, infra]
+    needs:
+      [
+        lint,
+        actionlint,
+        backend,
+        frontend,
+        mlops,
+        docker,
+        secrets-and-deps,
+        infra,
+      ]
     runs-on: ubuntu-latest
     steps:
       - name: All required jobs passed
