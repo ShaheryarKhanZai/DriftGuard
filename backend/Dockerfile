@@ -4,7 +4,10 @@ ARG APP_VERSION=dev
 ARG INSTALL_EXTRAS=false
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 APP_VERSION=${APP_VERSION} \
     DRIFT_WORK_DIR=/tmp/drift_work GENERATED_DIR=/app/generated FEEDBACK_DIR=/app/feedback MPLCONFIGDIR=/tmp/mpl
-RUN apt-get upgrade -y && apt-get install -y --no-install-recommends libgomp1 curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends libgomp1 curl \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt ./
 # CPU-only torch keeps the image small. The drift models do not need a GPU.
