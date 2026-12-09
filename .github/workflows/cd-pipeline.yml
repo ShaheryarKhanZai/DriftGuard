@@ -1,0 +1,81 @@
+# Continuous delivery of the ML pipeline itself: build the training and serving images, then update the SageMaker pipeline.
+name: CD ml pipeline
+
+on:
+  push:
+    branches: [main]
+    paths: ["mlops/**", ".github/workflows/cd-pipeline.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cd-pipeline
+  cancel-in-progress: false
+
+jobs:
+  images:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 90
+    outputs:
+      registry: ${{ steps.ecr.outputs.registry }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and push training image
+        uses: docker/build-push-action@v6
+        with:
+          context: mlops
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/driftguard/mlops:${{ github.sha }}
+          cache-from: type=gha,scope=mlops
+          cache-to: type=gha,mode=max,scope=mlops
+          provenance: false
+      - name: Build and push serving image
+        uses: docker/build-push-action@v6
+        with:
+          context: mlops
+          file: mlops/serving/Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/driftguard/serving:${{ github.sha }}
+          cache-from: type=gha,scope=serving
+          cache-to: type=gha,mode=max,scope=serving
+          provenance: false
+
+  upsert:
+    needs: images
+    strategy:
+      max-parallel: 1
+      matrix:
+        environment: [staging, production]      # production waits for approval
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: "mlops/requirements*.txt" }
+      - run: pip install -r mlops/requirements-pipeline.txt
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Create or update the SageMaker pipeline
+        working-directory: mlops
+        env:
+          SAGEMAKER_SUPPRESS_V2_WARNING: "1"
+        run: |
+          python -m driftguard_mlops.sagemaker_pipeline upsert \
+            --role-arn "${{ vars.SAGEMAKER_ROLE_ARN }}" \
+            --bucket "${{ vars.ML_BUCKET }}" \
+            --image-uri "${{ needs.images.outputs.registry }}/driftguard/mlops:${{ github.sha }}" \
+            --train-image-uri "${{ needs.images.outputs.registry }}/driftguard/mlops:${{ github.sha }}" \
+            --serving-image-uri "${{ needs.images.outputs.registry }}/driftguard/serving:${{ github.sha }}"

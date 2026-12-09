@@ -28,8 +28,14 @@ export default function UploadPage({ onRun, error, backendDown }) {
 
   return (
     <div className="page">
-      <h2>Compare two datasets</h2>
-      <p className="muted lead-in">Upload the data your model was built on (reference) and the data it sees now (production). Each can be one ZIP or plain data files. DriftGuard checks that the files fit the chosen type, then looks for drift.</p>
+      <section className="hero">
+        <div>
+          <span className="eyebrow">Data drift detection</span>
+          <h2>Catch the shift <span className="grad-text">before your model does.</span></h2>
+          <p className="muted lead-in">Upload the data your model was built on (reference) and the data it sees now (production). Each can be one ZIP or plain data files. DriftGuard checks that they fit the chosen type, then measures drift across tabular, text, image, time-series and audio data.</p>
+        </div>
+        <div className="hole" aria-hidden><div className="hole-core" /></div>
+      </section>
       {backendDown && <ErrorBanner title="Backend unreachable" message="Start the FastAPI server (see README) and reload this page." />}
       <ErrorBanner message={error} />
       <div className="card"><DatasetTypeSelector value={type} onChange={setType} /></div>

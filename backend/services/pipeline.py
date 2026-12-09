@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional
 
 from config import get_settings
 from services.drift_service import IntegrationError, publish_plots, run_drift
+from services import feedback_service, telemetry
 from services.llm_service import build_llm_input, run_llm
 from services.validation_service import check_compatibility, validate_dataset
 from services.zip_service import ZipError, cleanup, safe_extract
@@ -59,8 +60,15 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
         if job is None:
             return None
         snap = copy.deepcopy(job)
-    snap.pop("_ts", None)
+    for k in [k for k in snap if k.startswith("_")]:
+        snap.pop(k)
     return snap
+
+
+def get_llm_input(job_id: str) -> Optional[Dict[str, Any]]:
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        return copy.deepcopy(job.get("_llm_input")) if job else None
 
 
 def _purge_old() -> None:
@@ -94,6 +102,7 @@ def _set(job_id: str, **kw) -> None:
 def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str]) -> None:
     s = get_settings()
     work = Path(workdir)
+    started = time.time()
     try:
         # 1. extract
         _stage(job_id, "extract", "running")
@@ -134,7 +143,15 @@ def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str
 
         # 5. LLM (failure here never fails the job)
         _stage(job_id, "llm", "running")
-        llm = run_llm(build_llm_input(dataset_type, validation, drift, s), s)
+        llm_input = build_llm_input(dataset_type, validation, drift, s)
+        _set(job_id, _llm_input=llm_input)
+        llm = run_llm(llm_input, s)
+        if s.collect_training_data and llm["status"] == "ok":
+            try:
+                feedback_service.store("interpretations", {"job_id": job_id, "dataset_type": dataset_type, "llm_input": llm_input,
+                                                           "interpretation": llm["interpretation"], "app_version": s.app_version}, s)
+            except Exception:
+                log.warning("could not store interpretation record", exc_info=True)
         if llm["status"] == "ok":
             _stage(job_id, "llm", "done")
         else:
@@ -145,6 +162,10 @@ def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str
         report = build_report(job_id, dataset_type, get_job(job_id)["files"], validation, drift, llm)
         _stage(job_id, "report", "done")
         _set(job_id, report=report, status="completed", progress=100)
+        o = drift.get("overall", {})
+        telemetry.emit("job_completed", job_id=job_id, dataset_type=dataset_type, duration_s=round(time.time() - started, 2),
+                       drift_detected=o.get("drift_detected"), severity=o.get("severity"), score=o.get("score"),
+                       n_features=len(drift.get("features", [])), llm_status=llm["status"], app_version=s.app_version)
     except StageError as e:
         _fail(job_id, e.stage, e.code, e.message, e.details)
     except Exception as e:  # unexpected
@@ -163,6 +184,7 @@ def _fail(job_id: str, stage: str, code: str, message: str, details: Any = None)
                 st["status"], st["message"] = "failed", message
         job["status"] = "failed"
         job["error"] = {"stage": stage, "code": code, "message": message, "details": details}
+    telemetry.emit("job_failed", job_id=job_id, stage=stage, code=code, dataset_type=_JOBS[job_id]["dataset_type"])
 
 
 def build_report(job_id, dataset_type, files, validation, drift, llm) -> Dict[str, Any]:

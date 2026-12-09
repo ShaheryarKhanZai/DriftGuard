@@ -58,6 +58,26 @@ Extra fields the included scripts return, and how the dashboard uses them:
 - `severity` may be `moderate` (treated like `medium`).
 - Metrics with `null` values are hidden.
 
+Interactive charts: the UI does **not** show PNGs. Each entry in `plots[]` may carry a `spec` with the chart data,
+and the UI draws it as interactive Plotly charts (hover, zoom, legend toggle) in the dark theme. The included models fill
+`spec` automatically: `_drift_core.save_fig` reads the finished matplotlib figure through `_figspec.py`, so no per-plot code is needed.
+
+```json
+{"title": "Drift types (reference vs production)", "path": "/abs/plot.png", "description": "...",
+ "spec": {"title": "", "panels": [
+   {"title": "Brightness", "xlabel": "value", "ylabel": "density", "series": [
+      {"type": "bar", "name": "reference", "pos": [0.1, 0.2], "size": [0.1, 0.1], "value": [3, 5], "alpha": 0.5, "color": "#1f77b4"},
+      {"type": "line", "name": "production", "x": [0, 1], "y": [0, 1], "color": "#d95f02"},
+      {"type": "vline", "name": "mean", "x": 0.4},
+      {"type": "heatmap", "x": [0, 1], "y": [0, 1], "z": [[0, 1], [1, 0]], "zmin": -1, "zmax": 1},
+      {"type": "image", "src": "data:image/png;base64,..."}]}]}}
+```
+
+Series types: `bar`, `line`, `scatter`, `vline`, `hline`, `heatmap`, `image` (a dataset sample thumbnail, shown as a photo, not a chart).
+Panels may add `xticks`/`yticks` (`tickvals`, `ticktext`), `xscale`/`yscale` (`log`), `xreversed`/`yreversed`, `notes`.
+Reference colours (`#1f77b4`, `#d95f02`) are re-mapped to the theme. A plot without `spec` is not drawn.
+For your own scripts you can also return `distributions`, `timeseries` and `charts` (below). Those are drawn the same way.
+
 Original contract:
 
 Files (create each one you need):
@@ -186,6 +206,20 @@ Required: `overall_conclusion` (string) and `drift_assessment` with `drift_detec
 
 In every failure case the UI shows the reason and **no interpretation text**.
 
+## 4b. Calling a remote interpreter
+
+If the model runs on SageMaker (or any HTTP service), `drift_interpreter.py` can be two lines:
+
+```python
+from models.llms.remote_client import invoke_remote
+
+def interpret_drift(input_data: dict) -> dict:
+    return invoke_remote(input_data)
+```
+
+Environment: `INTERPRETER_ENDPOINT_NAME` (SageMaker, uses the task role) or `INTERPRETER_URL`, plus `INTERPRETER_TIMEOUT_S`.
+Any failure raises `RuntimeError`; the report then shows `failed` with the message and no interpretation.
+
 ## 5. API summary
 
 | Method | Path | Notes |
@@ -195,5 +229,6 @@ In every failure case the UI shows the reason and **no interpretation text**.
 | POST | `/api/jobs` | Returns `{job_id}` (202). 400 bad type or non-zip. 413 too large. |
 | GET | `/api/jobs/{id}` | `status`, `progress`, `stages`, `validation`, `error`, `report` |
 | GET | `/api/jobs/{id}/report` | Report only. 409 if not ready. |
+| POST | `/api/jobs/{id}/feedback` | Body `{rating: "up"|"down", comment?, corrected_interpretation?}`. 201. Stored for continuous training. A correction must match the interpreter output contract (422 otherwise). |
 
 `GET /api/health` is the quickest way to confirm your scripts are picked up.

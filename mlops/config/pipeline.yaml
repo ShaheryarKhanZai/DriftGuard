@@ -1,0 +1,68 @@
+# Continuous-training configuration for the DriftGuard interpreter model. Versioned in git.
+project: driftguard
+model_package_group: driftguard-interpreter
+
+data_validation:
+  min_records: 300
+  min_schema_valid_rate: 0.995
+  max_duplicate_input_rate: 0.02
+  max_label_mismatch_rate: 0.05
+  min_severity_classes: 3
+  min_class_share: 0.05
+  min_per_dataset_type: 30
+  max_input_chars: 12000
+
+split:
+  val_frac: 0.1
+  test_frac: 0.1
+  seed: 13
+
+training:
+  base_model_id: Qwen/Qwen2.5-1.5B-Instruct   # any causal LM with a chat template
+  method: qlora
+  epochs: 3
+  learning_rate: 0.0002
+  per_device_batch_size: 4
+  grad_accum_steps: 4
+  max_seq_len: 3072
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  seed: 13
+
+gates:
+  absolute:                         # the model must reach these on the held-out test set
+    contract_valid_rate: 0.99
+    severity_match_rate: 0.90
+    drift_flag_match_rate: 0.95
+    grounded_feature_rate: 0.98
+    numeric_grounding_rate: 0.90
+    completeness_rate: 0.90
+  latency_p95_s_max: 20
+  slices:                           # every modality with enough cases must hold up
+    min_cases: 5
+    floors: {contract_valid_rate: 0.95, severity_match_rate: 0.80}
+  vs_baseline: [severity_match_rate, numeric_grounding_rate]
+  max_regression_vs_champion:       # tolerated drop against the model currently in production
+    contract_valid_rate: 0.01
+    severity_match_rate: 0.02
+    drift_flag_match_rate: 0.02
+    grounded_feature_rate: 0.01
+    numeric_grounding_rate: 0.02
+    completeness_rate: 0.03
+  golden_must_pass: true
+
+monitoring:                         # triggers for continuous training
+  min_new_labelled_examples: 200
+  min_feedback_for_quality_check: 30
+  max_thumbs_down_rate: 0.25
+  psi_alert: 0.25                   # input drift on the interpreter's own inputs
+  dataset_type_tvd_alert: 0.2
+  window_days: 14
+  min_days_between_runs: 3
+
+deploy:
+  instance_type: ml.g5.xlarge
+  canary_percent: 10
+  canary_wait_seconds: 300
+  termination_wait_seconds: 300

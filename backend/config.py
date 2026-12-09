@@ -22,6 +22,12 @@ class Settings:
         self.max_llm_features = int(os.getenv("MAX_LLM_FEATURES", "50"))
         # Mock responses are for UI development only and are OFF by default.
         self.enable_mock_results = _bool("ENABLE_MOCK_RESULTS", False)
+        # Continuous-training data loop (see docs/MLOPS.md). Feedback is stored when a user clicks it.
+        # Interpretation records (numeric drift summary + model output) are stored only if COLLECT_TRAINING_DATA=true.
+        self.feedback_dir = Path(os.getenv("FEEDBACK_DIR", str(BASE_DIR / "feedback")))
+        self.feedback_s3_uri = os.getenv("FEEDBACK_S3_URI") or None   # e.g. s3://bucket/prefix
+        self.collect_training_data = _bool("COLLECT_TRAINING_DATA", False)
+        self.app_version = os.getenv("APP_VERSION", "dev")
 
     @property
     def max_upload_bytes(self) -> int:

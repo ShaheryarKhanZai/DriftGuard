@@ -1,100 +1,89 @@
 import { useState } from "react";
-import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { assetUrl } from "../services/api.js";
 import { label } from "../utils.js";
-
-const COLORS = { reference: "#2f6f9f", production: "#d1731f" };
-const FALLBACK = ["#2f6f9f", "#d1731f", "#4d8f5b", "#8a5fa8", "#b04a5a", "#667"];
-const color = (name, i) => COLORS[String(name).toLowerCase()] || FALLBACK[i % FALLBACK.length];
-
-/** Generic series chart: {x:[...], series:{name:[...]}} */
-function SeriesChart({ title, x = [], series = {}, type = "line", xLabel, yLabel }) {
-  const names = Object.keys(series);
-  if (!x.length || !names.length) return null;
-  const data = x.map((xv, i) => {
-    const row = { x: xv };
-    names.forEach((n) => { row[n] = Array.isArray(series[n]) ? series[n][i] : undefined; });
-    return row;
-  });
-  const Chart = type === "bar" ? BarChart : LineChart;
-  return (
-    <figure className="chart">
-      <figcaption>{title}</figcaption>
-      <ResponsiveContainer width="100%" height={260}>
-        <Chart data={data} margin={{ top: 8, right: 12, left: 0, bottom: xLabel ? 18 : 0 }}>
-          <CartesianGrid stroke="#e3e8ee" vertical={false} />
-          <XAxis dataKey="x" tick={{ fontSize: 11 }} minTickGap={24} label={xLabel ? { value: xLabel, position: "insideBottom", offset: -8, fontSize: 11 } : undefined} />
-          <YAxis tick={{ fontSize: 11 }} width={48} label={yLabel ? { value: yLabel, angle: -90, position: "insideLeft", fontSize: 11 } : undefined} />
-          <Tooltip />
-          {names.length > 1 && <Legend />}
-          {names.map((n, i) =>
-            type === "bar"
-              ? <Bar key={n} dataKey={n} fill={color(n, i)} isAnimationActive={false} />
-              : <Line key={n} dataKey={n} stroke={color(n, i)} dot={false} strokeWidth={2} isAnimationActive={false} connectNulls />
-          )}
-        </Chart>
-      </ResponsiveContainer>
-    </figure>
-  );
-}
+import { panelFigure, seriesFigure } from "../chartSpecs.js";
+import PlotlyChart from "./PlotlyChart.jsx";
 
 function Limited({ items, render, step = 6 }) {
   const [n, setN] = useState(step);
   return (
     <>
       <div className="chart-grid">{items.slice(0, n).map(render)}</div>
-      {items.length > n && (
-        <button className="btn btn-quiet no-print" onClick={() => setN(n + step)}>Show more ({items.length - n} left)</button>
-      )}
+      {items.length > n && <button className="btn btn-ghost no-print" onClick={() => setN(n + step)}>Show {Math.min(step, items.length - n)} more ({items.length - n} left)</button>}
     </>
+  );
+}
+
+/** Photos from the datasets (not charts): shown as a labelled thumbnail grid. */
+function Samples({ panels }) {
+  const rows = {};
+  panels.forEach((p) => { (rows[p.row ?? 0] = rows[p.row ?? 0] || []).push(p); });
+  return (
+    <div className="samples">
+      {Object.entries(rows).sort((a, b) => a[0] - b[0]).map(([r, ps]) => (
+        <div className="sample-row" key={r}>
+          <div className="sample-label">{ps.find((p) => p.ylabel)?.ylabel || (Number(r) === 0 ? "reference" : "production")}</div>
+          <div className="sample-strip">{ps.map((p, i) => <img key={i} src={p.series.find((s) => s.type === "image").src} alt={p.title || "sample"} />)}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function FigureBlock({ plot, open }) {
+  const panels = plot.spec?.panels || [];
+  const images = panels.filter((p) => p.series.some((s) => s.type === "image"));
+  const charts = panels.filter((p) => !p.series.some((s) => s.type === "image"));
+  if (!panels.length) return null;
+  return (
+    <details className="figure" open={open}>
+      <summary><span>{plot.title}</span><em>{plot.description}</em></summary>
+      {images.length > 0 && <Samples panels={images} />}
+      <div className="chart-grid">
+        {charts.map((p, i) => (
+          <PlotlyChart key={i} title={p.title || undefined} subtitle={p.notes?.length ? p.notes.join(" · ") : undefined} figure={panelFigure(p)} />
+        ))}
+      </div>
+    </details>
   );
 }
 
 const Sub = ({ children }) => <h4 className="sub">{children}</h4>;
 
 export default function Charts({ distributions = [], timeseries = [], charts = [], plots = [] }) {
-  const has = distributions.length || timeseries.length || charts.length || plots.length;
-  if (!has) return <p className="muted">No visualization data was reported.</p>;
+  const figs = plots.filter((p) => p.spec?.panels?.length);
+  if (!distributions.length && !timeseries.length && !charts.length && !figs.length) return <p className="muted">No visualization data was reported.</p>;
   return (
     <div>
+      {charts.length > 0 && (
+        <section>
+          <Sub>Overview</Sub>
+          <Limited items={charts} render={(c, i) => (
+            <PlotlyChart key={i} title={c.title || `Chart ${i + 1}`} figure={seriesFigure({ x: c.x, series: c.series, type: c.type === "bar" ? "bar" : "line", xLabel: c.x_label, yLabel: c.y_label, categorical: c.type === "bar" })} />
+          )} />
+        </section>
+      )}
       {distributions.length > 0 && (
         <section>
           <Sub>Distribution comparison</Sub>
-          <Limited
-            items={distributions}
-            render={(d, i) => {
-              const series = d.series || { reference: d.reference, production: d.production };
-              return <SeriesChart key={i} title={label(d.feature || d.name || `Feature ${i + 1}`)} x={d.labels || d.bins || (series.reference || []).map((_, j) => j)} series={series} type="bar" xLabel={d.x_label} yLabel={d.y_label} />;
-            }}
-          />
+          <Limited items={distributions} render={(d, i) => (
+            <PlotlyChart key={i} title={label(d.feature || d.name || `Feature ${i + 1}`)} subtitle={d.drift_type ? label(d.drift_type) : undefined}
+              figure={seriesFigure({ x: d.labels || d.bins || (d.reference || []).map((_, j) => j), series: d.series || { reference: d.reference, production: d.production }, type: "bar", xLabel: d.x_label, yLabel: d.y_label || "share", categorical: true })} />
+          )} />
         </section>
       )}
       {timeseries.length > 0 && (
         <section>
           <Sub>Time series</Sub>
-          <Limited items={timeseries} render={(t, i) => <SeriesChart key={i} title={label(t.name || t.title || `Series ${i + 1}`)} x={t.x || t.timestamps || []} series={t.series || {}} type="line" xLabel={t.x_label} yLabel={t.y_label} />} />
+          <Limited items={timeseries} render={(t, i) => (
+            <PlotlyChart key={i} title={label(t.name || t.title || `Series ${i + 1}`)} figure={seriesFigure({ x: t.x || t.timestamps || [], series: t.series || {}, type: "line", xLabel: t.x_label, yLabel: t.y_label })} />
+          )} />
         </section>
       )}
-      {charts.length > 0 && (
+      {figs.length > 0 && (
         <section>
-          <Sub>Additional charts</Sub>
-          <Limited items={charts} render={(c, i) => <SeriesChart key={i} title={c.title || `Chart ${i + 1}`} x={c.x || []} series={c.series || {}} type={c.type === "bar" ? "bar" : "line"} xLabel={c.x_label} yLabel={c.y_label} />} />
-        </section>
-      )}
-      {plots.length > 0 && (
-        <section>
-          <Sub>Generated plots</Sub>
-          <div className="chart-grid">
-            {plots.map((p, i) => (
-              <figure className="chart" key={i}>
-                <figcaption>{p.title || `Plot ${i + 1}`}</figcaption>
-                {p.url || p.data_uri
-                  ? <img className="plot" src={p.data_uri || assetUrl(p.url)} alt={p.title || `Plot ${i + 1}`} />
-                  : <p className="muted">{p.error || "Plot unavailable"}</p>}
-                {p.description && <p className="muted">{p.description}</p>}
-              </figure>
-            ))}
-          </div>
+          <Sub>Detailed analysis figures</Sub>
+          <p className="muted small">Every chart is interactive: hover for values, drag to zoom, double-click to reset.</p>
+          {figs.map((p, i) => <FigureBlock key={i} plot={p} open={i === 0} />)}
         </section>
       )}
     </div>

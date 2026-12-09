@@ -55,10 +55,10 @@ export default function App() {
   return (
     <div className="app">
       <header className="topbar no-print">
-        <h1>DriftGuard</h1>
-        <nav aria-label="Progress">
-          {STEPS.map(([id, name], i) => (
-            <span key={id} className={`step ${step === id ? "on" : ""}`}>{i + 1}. {name}</span>
+        <div className="brand"><i className="brand-mark" aria-hidden /><h1><span>DriftGuard</span></h1></div>
+        <nav className="steps" aria-label="Progress">
+          {STEPS.map(([id, name]) => (
+            <span key={id} className={`step ${step === id ? "on" : ""}`} aria-current={step === id ? "step" : undefined}>{name}</span>
           ))}
         </nav>
       </header>

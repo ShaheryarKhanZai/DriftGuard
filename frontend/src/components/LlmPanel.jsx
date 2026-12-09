@@ -1,4 +1,5 @@
 import { fmt } from "../utils.js";
+import Feedback from "./Feedback.jsx";
 import Severity from "./Severity.jsx";
 
 function List({ title, items }) {
@@ -11,7 +12,7 @@ function List({ title, items }) {
   );
 }
 
-export default function LlmPanel({ llm }) {
+export default function LlmPanel({ llm, jobId }) {
   if (!llm) return null;
   if (llm.status !== "ok" || !llm.interpretation) {
     const title = { unavailable: "Interpreter not installed", invalid_response: "Interpreter returned an invalid response", failed: "Interpreter failed" }[llm.status] || "No interpretation";
@@ -37,6 +38,7 @@ export default function LlmPanel({ llm }) {
       <List title="Possible causes" items={i.possible_causes} />
       <List title="Recommendations" items={i.recommendations} />
       <List title="Limitations" items={i.limitations} />
+      {jobId && <Feedback jobId={jobId} />}
     </div>
   );
 }

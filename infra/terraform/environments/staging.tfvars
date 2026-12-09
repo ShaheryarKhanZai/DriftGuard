@@ -1,0 +1,12 @@
+environment                 = "staging"
+aws_region                  = "us-east-1"
+github_repo                 = "YOUR_ORG/driftguard"
+create_ecr                  = true # staging owns the ECR repositories
+create_github_oidc_provider = true # once per AWS account
+backend_cpu                 = 2048
+backend_memory              = 8192
+frontend_desired_count      = 1
+single_nat_gateway          = true
+collect_training_data       = false
+# certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
+# alert_email              = "you@example.com"

@@ -1,0 +1,53 @@
+# Roll a registered model out to the SageMaker endpoint. The "model-approval" GitHub environment must have required
+# reviewers: approving the job is the human decision that moves the model package from PendingManualApproval to Approved.
+name: CD model
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      package_arn: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      environment: { type: choice, options: [production, staging], default: production }
+      package_arn: { description: "Model package ARN from the registry", required: true }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  approve-and-deploy:
+    runs-on: ubuntu-latest
+    environment: model-approval-${{ inputs.environment }}
+    timeout-minutes: 180
+    concurrency:
+      group: model-deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: "mlops/requirements*.txt" }
+      - run: pip install -r mlops/requirements.txt
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Show what is being approved
+        run: |
+          aws sagemaker describe-model-package --model-package-name "${{ inputs.package_arn }}" \
+            --query '{status:ModelApprovalStatus,created:CreationTime,metadata:CustomerMetadataProperties}' --output json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Approve and deploy with canary and automatic rollback
+        working-directory: mlops
+        run: |
+          python -m driftguard_mlops.deploy \
+            --package-arn "${{ inputs.package_arn }}" \
+            --endpoint "${{ vars.INTERPRETER_ENDPOINT }}" \
+            --role-arn "${{ vars.SAGEMAKER_ROLE_ARN }}" \
+            --alarms "${{ vars.ROLLBACK_ALARMS }}" \
+            --approve
+      - name: Mark the package Rejected if the rollout failed
+        if: failure()
+        run: |
+          aws sagemaker update-model-package --model-package-arn "${{ inputs.package_arn }}" --model-approval-status Rejected \
+            --approval-description "rollout failed in ${{ github.run_id }}" || true

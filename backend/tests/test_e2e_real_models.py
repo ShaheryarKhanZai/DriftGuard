@@ -74,4 +74,5 @@ def test_real_model_end_to_end(dtype, gen, monkeypatch, tmp_path):
     d = job["report"]["drift"]
     assert d["overall"]["severity"] and d["features"] and d["charts"]
     assert all(p.get("url") for p in d["plots"])
+    assert any(p.get("spec") and p["spec"]["panels"] for p in d["plots"]), "interactive chart specs missing"
     assert (tmp_path / "generated" / jid).exists()

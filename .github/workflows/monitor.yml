@@ -1,0 +1,47 @@
+# Production monitoring that can start continuous training: new labelled data, quality drop, or input drift.
+name: Monitor (CT trigger)
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  actions: write            # to start the CT workflow
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      PYTHONPATH: mlops
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip, cache-dependency-path: "mlops/requirements*.txt" }
+      - run: pip install -r mlops/requirements.txt
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: When did training last run?
+        id: last
+        run: |
+          t=$(aws sagemaker list-pipeline-executions --pipeline-name driftguard-interpreter-ct --sort-by CreationTime --sort-order Descending \
+                --max-results 1 --query 'PipelineExecutionSummaries[0].StartTime' --output text 2>/dev/null || true)
+          [ "$t" = "None" ] && t=""
+          echo "t=$t" >> "$GITHUB_OUTPUT"
+      - name: Run the monitoring checks
+        id: mon
+        run: |
+          python -m driftguard_mlops.cli monitor --records "s3://${{ vars.ML_BUCKET }}/app" --registry sagemaker \
+            ${{ steps.last.outputs.t != '' && format('--last-run-at "{0}"', steps.last.outputs.t) || '' }} --out trigger.json
+          { echo "### Monitoring"; echo '```json'; cat trigger.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Start continuous training
+        if: steps.mon.outputs.trigger == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ct.yml -f environment=production -f "reason=${{ steps.mon.outputs.reasons }}"

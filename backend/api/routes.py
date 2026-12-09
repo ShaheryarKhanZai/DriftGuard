@@ -5,11 +5,14 @@ import tempfile
 from pathlib import Path
 from typing import List
 
+from pydantic import BaseModel, Field, ValidationError
+from schemas.schemas import LLMInterpretation
+from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
 
 from config import get_settings
 from schemas.schemas import DatasetType, JobCreated, JobStatus
-from services import pipeline
+from services import feedback_service, pipeline, telemetry
 from services.drift_service import DRIFT_MODULES
 from services.llm_service import LLM_MODULE
 from services.validation_service import DATASET_TYPES, TYPE_IDS
@@ -44,6 +47,7 @@ def health():
     s = get_settings()
     return {
         "status": "ok",
+        "version": s.app_version,
         "mock_enabled": s.enable_mock_results,
         "limits": {"max_upload_mb": s.max_upload_mb, "max_extracted_mb": s.max_extracted_mb},
         "drift_scripts": {t: _available(m) for t, m in DRIFT_MODULES.items()},
@@ -124,3 +128,38 @@ def get_report(job_id: str):
     if job["report"] is None:
         raise HTTPException(409, detail={"code": "report_not_ready", "message": f"Job status is '{job['status']}'"})
     return job["report"]
+
+
+class FeedbackIn(BaseModel):
+    rating: str = Field(pattern="^(up|down)$")
+    comment: Optional[str] = Field(default=None, max_length=500)
+    corrected_interpretation: Optional[dict] = None
+
+
+@router.post("/jobs/{job_id}/feedback", status_code=201)
+def post_feedback(job_id: str, body: FeedbackIn):
+    """Human feedback on the interpretation. Becomes labelled data for the next training run."""
+    s = get_settings()
+    job = pipeline.get_job(job_id)
+    if job is None:
+        raise HTTPException(404, detail={"code": "job_not_found", "message": "Job not found or expired"})
+    if job["report"] is None:
+        raise HTTPException(409, detail={"code": "report_not_ready", "message": "No report to give feedback on"})
+    corrected = None
+    if body.corrected_interpretation is not None:
+        try:
+            corrected = LLMInterpretation.model_validate(body.corrected_interpretation).model_dump()
+        except ValidationError as e:
+            raise HTTPException(422, detail={"code": "invalid_correction", "message": str(e)[:300]})
+    llm = job["report"].get("llm", {})
+    record = {"job_id": job_id, "dataset_type": job["dataset_type"], "rating": body.rating, "comment": body.comment,
+              "llm_status": llm.get("status"), "interpretation": llm.get("interpretation"), "corrected_interpretation": corrected,
+              "app_version": s.app_version}
+    if s.collect_training_data:
+        record["llm_input"] = pipeline.get_llm_input(job_id)
+    try:
+        where = feedback_service.store("feedback", record, s)
+    except Exception as e:
+        raise HTTPException(500, detail={"code": "feedback_store_failed", "message": f"Could not store feedback: {type(e).__name__}"})
+    telemetry.emit("feedback", job_id=job_id, rating=body.rating, llm_status=llm.get("status"))
+    return {"stored": True, "location": where}

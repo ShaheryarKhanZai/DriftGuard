@@ -1,0 +1,6 @@
+# Copy to backend.hcl (not committed). Values come from infra/bootstrap outputs.
+bucket         = "driftguard-tfstate-123456789012"
+key            = "driftguard/staging/terraform.tfstate"   # use .../production/... for production
+region         = "us-east-1"
+dynamodb_table = "driftguard-tflock"
+encrypt        = true

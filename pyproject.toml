@@ -1,0 +1,11 @@
+[tool.ruff]
+line-length = 160
+target-version = "py310"
+extend-exclude = ["backend/models/drift_models", "frontend", "infra"]   # drift_models is your research code; style rules are not enforced on it
+
+[tool.ruff.lint]
+select = ["E", "F", "B"]
+ignore = ["E501", "E701", "E702", "E731", "E741", "E402", "B008", "B904", "I001"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["B011", "B017"]

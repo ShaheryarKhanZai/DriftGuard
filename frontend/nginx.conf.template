@@ -1,0 +1,26 @@
+server {
+  listen 80;
+  server_name _;
+  root /usr/share/nginx/html;
+  index index.html;
+  client_max_body_size 250m;
+
+  add_header X-Content-Type-Options nosniff always;
+  add_header X-Frame-Options DENY always;
+  add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+  location = /healthz { access_log off; return 200 "ok"; }
+
+  # Used by docker compose. On AWS the load balancer sends /api and /generated straight to the backend.
+  location /api/ {
+    proxy_pass ${BACKEND_URL};
+    proxy_read_timeout 300s;
+    proxy_request_buffering off;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+  location /generated/ { proxy_pass ${BACKEND_URL}; }
+
+  location /assets/ { expires 1y; add_header Cache-Control "public, immutable"; try_files $uri =404; }
+  location / { try_files $uri /index.html; add_header Cache-Control "no-cache"; }
+}

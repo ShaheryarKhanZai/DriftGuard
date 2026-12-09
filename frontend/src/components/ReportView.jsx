@@ -3,6 +3,7 @@ import Charts from "./Charts.jsx";
 import FeatureTable from "./FeatureTable.jsx";
 import LlmPanel from "./LlmPanel.jsx";
 import MetricsGrid from "./MetricsGrid.jsx";
+import ScoreRing from "./ScoreRing.jsx";
 import Severity from "./Severity.jsx";
 
 const TYPE_LABEL = { tabular: "Tabular", text: "Text", vision: "Computer Vision", timeseries: "Time Series", audio: "Audio" };
@@ -69,12 +70,7 @@ export default function ReportView({ report }) {
             <div className="muted">Severity</div>
             <Severity value={o.severity} large />
           </div>
-          {o.score !== undefined && (
-            <div>
-              <div className="muted">Overall score</div>
-              <div className="big">{fmt(o.score)}</div>
-            </div>
-          )}
+          {o.score !== undefined && <ScoreRing score={o.score} severity={o.severity} />}
         </div>
         <Summary data={Object.fromEntries(Object.entries(o).filter(([k]) => !["drift_detected", "severity", "score", "score_definition"].includes(k)))} />
         {o.score_definition && <details className="def"><summary>How the score is defined</summary><p>{o.score_definition}</p></details>}
@@ -95,7 +91,7 @@ export default function ReportView({ report }) {
       </Section>
 
       <Section title="Interpretation, causes and recommendations">
-        <LlmPanel llm={report.llm} />
+        <LlmPanel llm={report.llm} jobId={report.job_id} />
       </Section>
 
       <Section title="Dataset comparison">

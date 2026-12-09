@@ -38,3 +38,6 @@ export function createJob(datasetType, reference, production, onProgress) {
     xhr.send(form);
   });
 }
+
+export const postFeedback = (jobId, rating, comment) =>
+  fetch(`${BASE}/api/jobs/${jobId}/feedback`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rating, comment: comment || undefined }) }).then(handle);

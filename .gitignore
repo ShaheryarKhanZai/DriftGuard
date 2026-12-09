@@ -7,3 +7,20 @@ backend/generated/*
 !backend/generated/.gitkeep
 frontend/node_modules/
 frontend/dist/
+
+# infrastructure
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+infra/terraform/*.hcl
+!infra/terraform/backend.hcl.example
+
+# local pipeline output and app data
+mlops/work/
+mlops/registry/
+backend/feedback/
+*.egg-info/
+.ruff_cache/
+.DS_Store

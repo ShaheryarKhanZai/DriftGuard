@@ -1,0 +1,88 @@
+# Reusable: roll the backend and frontend images for one commit out to one environment, smoke test, roll back on failure.
+name: Deploy to environment
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      sha: { type: string, required: true }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 45
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      SHA: ${{ inputs.sha }}
+      CLUSTER: ${{ vars.ECS_CLUSTER }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.sha }}" }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - name: Remember what is running now (for rollback)
+        id: prev
+        run: |
+          echo "backend=$(aws ecs describe-services --cluster "$CLUSTER" --services backend --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+          echo "frontend=$(aws ecs describe-services --cluster "$CLUSTER" --services frontend --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+
+      - name: Current backend task definition
+        run: aws ecs describe-task-definition --task-definition "${{ vars.BACKEND_FAMILY }}" --query taskDefinition > backend-td.json
+      - name: Render backend task definition
+        id: render-be
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: backend-td.json
+          container-name: backend
+          image: ${{ steps.ecr.outputs.registry }}/driftguard/backend:${{ inputs.sha }}
+          environment-variables: |
+            APP_VERSION=${{ inputs.sha }}
+      - name: Deploy backend
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-be.outputs.task-definition }}
+          service: backend
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          wait-for-minutes: 20
+
+      - name: Current frontend task definition
+        run: aws ecs describe-task-definition --task-definition "${{ vars.FRONTEND_FAMILY }}" --query taskDefinition > frontend-td.json
+      - name: Render frontend task definition
+        id: render-fe
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: frontend-td.json
+          container-name: frontend
+          image: ${{ steps.ecr.outputs.registry }}/driftguard/frontend:${{ inputs.sha }}
+      - name: Deploy frontend
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-fe.outputs.task-definition }}
+          service: frontend
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+
+      - name: Smoke test (UI, API version, one real analysis)
+        run: python3 scripts/smoke_test.py --base-url "${{ vars.APP_URL }}" --expect-version "${{ inputs.sha }}"
+
+      - name: Roll back to the previous revision
+        if: failure()
+        run: |
+          echo "::error::Deployment failed. Rolling back."
+          aws ecs update-service --cluster "$CLUSTER" --service backend --task-definition "${{ steps.prev.outputs.backend }}" >/dev/null
+          aws ecs update-service --cluster "$CLUSTER" --service frontend --task-definition "${{ steps.prev.outputs.frontend }}" >/dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services backend frontend

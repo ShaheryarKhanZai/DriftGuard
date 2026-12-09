@@ -1,0 +1,202 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "20"
+  SAGEMAKER_SUPPRESS_V2_WARNING: "1"
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mlops: ${{ steps.f.outputs.mlops }}
+      infra: ${{ steps.f.outputs.infra }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: f
+        with:
+          filters: |
+            mlops:
+              - 'mlops/**'
+              - 'backend/schemas/**'
+            infra:
+              - 'infra/**'
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: pip install ruff
+      - run: ruff check backend mlops scripts
+
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: raven-actions/actionlint@v2
+
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install (CPU torch keeps this fast)
+        working-directory: backend
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
+          pip install -r requirements.txt
+      - name: Unit, API and end-to-end tests (real drift models, offline encoders)
+        working-directory: backend
+        run: python -m pytest -q --junitxml=junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: backend-junit, path: backend/junit.xml }
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+
+  mlops:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            mlops/requirements*.txt
+            backend/requirements.txt
+      - name: Install
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1"
+          pip install -r backend/requirements.txt -r mlops/requirements-pipeline.txt
+          pip install "transformers>=4.46,<5" "peft>=0.13,<1" "accelerate>=1.0,<2" tokenizers
+      - name: Tests (data validation, evaluation, gates, registry, monitor, CPU training smoke, pipeline definition)
+        working-directory: mlops
+        run: python -m pytest -q
+      - name: Pipeline smoke test (whole CT flow on synthetic data, no AWS)
+        working-directory: mlops
+        run: |
+          python -m driftguard_mlops.make_sample_data --out /tmp/data.jsonl --n 500
+          python -m driftguard_mlops.local_pipeline --data /tmp/data.jsonl --workdir /tmp/ct-smoke
+      - name: A pipeline run on bad data must fail
+        working-directory: mlops
+        run: |
+          python -m driftguard_mlops.make_sample_data --out /tmp/small.jsonl --n 50
+          if python -m driftguard_mlops.local_pipeline --data /tmp/small.jsonl --workdir /tmp/ct-bad; then echo "expected failure"; exit 1; fi
+
+  docker:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: hadolint/hadolint-action@v3.1.0
+        with: { dockerfile: backend/Dockerfile, failure-threshold: error }
+      - uses: hadolint/hadolint-action@v3.1.0
+        with: { dockerfile: frontend/Dockerfile, failure-threshold: error }
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          load: true
+          tags: driftguard-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          load: true
+          tags: driftguard-frontend:ci
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+      - name: Image scan (backend)
+        uses: aquasecurity/trivy-action@0.28.0
+        with: { image-ref: "driftguard-backend:ci", severity: "CRITICAL,HIGH", ignore-unfixed: true, exit-code: "1" }
+      - name: Image scan (frontend)
+        uses: aquasecurity/trivy-action@0.28.0
+        with: { image-ref: "driftguard-frontend:ci", severity: "CRITICAL,HIGH", ignore-unfixed: true, exit-code: "1" }
+      - name: Container starts and answers health checks
+        run: |
+          docker run -d --name be -p 8000:8000 -e APP_VERSION=ci driftguard-backend:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8000/api/health && break || sleep 2; done
+          curl -fsS localhost:8000/api/health | grep -q '"version":"ci"'
+      - name: ML images build (only when mlops changed; not pushed)
+        if: needs.changes.outputs.mlops == 'true'
+        run: |
+          docker build -t dg-mlops:ci mlops
+          docker build -t dg-serving:ci -f mlops/serving/Dockerfile mlops
+
+  secrets-and-deps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: gitleaks/gitleaks-action@v2
+        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ env.PYTHON_VERSION }}" }
+      - run: pip install pip-audit && pip-audit -r backend/requirements.txt -r mlops/requirements.txt --progress-spinner off || echo "::warning::pip-audit found issues (see log)"
+
+  infra:
+    needs: changes
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -recursive -check
+        working-directory: infra
+      - run: terraform init -backend=false -input=false && terraform validate
+        working-directory: infra/terraform
+      - uses: terraform-linters/setup-tflint@v4
+      - run: tflint --chdir=infra/terraform
+
+  ci-ok:
+    if: always()
+    needs: [lint, actionlint, backend, frontend, mlops, docker, secrets-and-deps, infra]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All required jobs passed
+        run: |
+          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ] || [ "${{ contains(needs.*.result, 'cancelled') }}" = "true" ]; then
+            echo "A required job failed"; exit 1
+          fi

@@ -675,8 +675,16 @@ SEV_COLORS = {"none": "#7f7f7f", "low": "#bcbd22", "moderate": "#ff7f0e", "high"
 
 plt.rcParams.update({"axes.grid": True, "grid.alpha": .25, "axes.spines.top": False, "axes.spines.right": False, "figure.dpi": 100})
 
+FIG_SPECS = {}   # str(path) -> interactive chart spec (see _figspec.py); read by describe_plots
+
 def save_fig(fig, path, show=False):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
+    try:
+        try: from . import _figspec
+        except ImportError: import _figspec
+        spec = _figspec.figure_to_spec(fig)
+        if spec: FIG_SPECS[str(Path(path).resolve())] = spec
+    except Exception: pass
     fig.savefig(path, dpi=85, bbox_inches="tight")
     if show: plt.show()
     plt.close(fig)
@@ -1007,8 +1015,9 @@ def describe_plots(paths):
     out = []
     for p in paths or []:
         stem = Path(p).stem; key = next((k for k in sorted(PLOT_DESCRIPTIONS, key=len, reverse=True) if stem.endswith("_" + k) or stem == k), None)
-        out.append({"title": (key or stem).replace("_", " ").capitalize() + " (reference vs production)", "path": str(Path(p).resolve()),
-                    "description": PLOT_DESCRIPTIONS.get(key, "User-facing figure; reference = blue, production = orange.")})
+        rp = str(Path(p).resolve())
+        out.append({"title": (key or stem).replace("_", " ").capitalize() + " (reference vs production)", "path": rp,
+                    "description": PLOT_DESCRIPTIONS.get(key, "User-facing figure; reference = blue, production = orange."), "spec": FIG_SPECS.pop(rp, None)})
     return out
 
 def hist_distribution(name, r, p, bins=20, drift_type=None):

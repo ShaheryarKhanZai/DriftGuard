@@ -1,0 +1,3 @@
+#!/bin/sh
+# SageMaker runs: docker run <image> serve
+exec python -m uvicorn serving.app:app --host 0.0.0.0 --port 8080 --workers 1

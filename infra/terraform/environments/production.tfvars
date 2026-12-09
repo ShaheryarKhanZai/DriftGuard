@@ -1,0 +1,13 @@
+environment                 = "production"
+aws_region                  = "us-east-1"
+github_repo                 = "YOUR_ORG/driftguard"
+create_ecr                  = false # uses the repositories created by staging (same image digest is promoted)
+create_github_oidc_provider = false
+backend_cpu                 = 4096
+backend_memory              = 16384
+frontend_desired_count      = 2
+single_nat_gateway          = false
+collect_training_data       = true # only if your users agreed; see docs/SECURITY.md
+# certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
+# alert_email              = "you@example.com"
+# interpreter_endpoint_name = "driftguard-interpreter"
