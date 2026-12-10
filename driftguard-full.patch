@@ -1,0 +1,3073 @@
+diff --git a/.github/workflows/cd-model-auto.yml b/.github/workflows/cd-model-auto.yml
+new file mode 100644
+index 0000000..68e9830
+--- /dev/null
++++ b/.github/workflows/cd-model-auto.yml
+@@ -0,0 +1,19 @@
++# Starts when a model package is set to Approved in the SageMaker Model Registry (EventBridge -> repository_dispatch,
++# see infra/terraform/sagemaker.tf). Approving in the registry IS the human decision, so no second approval here.
++name: CD model (auto, on registry approval)
++
++on:
++  repository_dispatch:
++    types: [model-approved]
++
++permissions:
++  contents: read
++  id-token: write
++
++jobs:
++  deploy:
++    uses: ./.github/workflows/cd-model.yml
++    with:
++      environment: ${{ github.event.client_payload.environment }}
++      package_arn: ${{ github.event.client_payload.package_arn }}
++      already_approved: true
+diff --git a/.github/workflows/cd-model.yml b/.github/workflows/cd-model.yml
+index d84f3d7..26a06a8 100644
+--- a/.github/workflows/cd-model.yml
++++ b/.github/workflows/cd-model.yml
+@@ -1,5 +1,10 @@
+-# Roll a registered model out to the SageMaker endpoint. The "model-approval" GitHub environment must have required
+-# reviewers: approving the job is the human decision that moves the model package from PendingManualApproval to Approved.
++# Roll a registered model out to the SageMaker endpoint (canary, alarm rollback, golden smoke test).
++#
++# Two ways in:
++#  - manual / CT pipeline (already_approved=false): the "model-approval-<env>" GitHub environment must have required reviewers.
++#    Approving the job is the human decision; the job then marks the package Approved.
++#  - automatic (already_approved=true, from cd-model-auto.yml): someone already approved the package in the SageMaker Model
++#    Registry, an EventBridge rule sent that here, and the job deploys it without a second approval.
+ name: CD model
+ 
+ on:
+@@ -7,6 +12,7 @@ on:
+     inputs:
+       environment: { type: string, required: true }
+       package_arn: { type: string, required: true }
++      already_approved: { type: boolean, required: false, default: false }
+   workflow_dispatch:
+     inputs:
+       environment: { type: choice, options: [production, staging], default: production }
+@@ -19,12 +25,20 @@ permissions:
+ jobs:
+   approve-and-deploy:
+     runs-on: ubuntu-latest
+-    environment: model-approval-${{ inputs.environment }}
++    environment: ${{ inputs.already_approved && format('model-deploy-{0}', inputs.environment) || format('model-approval-{0}', inputs.environment) }}
+     timeout-minutes: 180
+     concurrency:
+       group: model-deploy-${{ inputs.environment }}
+       cancel-in-progress: false
++    env:
++      PACKAGE_ARN: ${{ inputs.package_arn }}
++      DEPLOY_ENV: ${{ inputs.environment }}
++      ALREADY_APPROVED: ${{ inputs.already_approved }}
+     steps:
++      - name: Check the inputs
++        run: |
++          [[ "$DEPLOY_ENV" =~ ^(production|staging)$ ]] || { echo "::error::bad environment"; exit 1; }
++          [[ "$PACKAGE_ARN" =~ ^arn:aws:sagemaker:[a-z0-9-]+:[0-9]{12}:model-package/[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad package ARN"; exit 1; }
+       - uses: actions/checkout@v4
+       - uses: actions/setup-python@v5
+         with: { python-version: "3.12", cache: pip, cache-dependency-path: "mlops/requirements*.txt" }
+@@ -33,21 +47,22 @@ jobs:
+         with:
+           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+           aws-region: ${{ vars.AWS_REGION }}
+-      - name: Show what is being approved
++      - name: Show what is being deployed
+         run: |
+-          aws sagemaker describe-model-package --model-package-name "${{ inputs.package_arn }}" \
++          aws sagemaker describe-model-package --model-package-name "$PACKAGE_ARN" \
+             --query '{status:ModelApprovalStatus,created:CreationTime,metadata:CustomerMetadataProperties}' --output json | tee -a "$GITHUB_STEP_SUMMARY"
+-      - name: Approve and deploy with canary and automatic rollback
++      - name: Deploy with canary and automatic rollback
+         working-directory: mlops
+         run: |
++          flag="--approve"; [ "$ALREADY_APPROVED" = "true" ] && flag="--skip-if-deployed"
+           python -m driftguard_mlops.deploy \
+-            --package-arn "${{ inputs.package_arn }}" \
++            --package-arn "$PACKAGE_ARN" \
+             --endpoint "${{ vars.INTERPRETER_ENDPOINT }}" \
+             --role-arn "${{ vars.SAGEMAKER_ROLE_ARN }}" \
+             --alarms "${{ vars.ROLLBACK_ALARMS }}" \
+-            --approve
++            $flag
+       - name: Mark the package Rejected if the rollout failed
+         if: failure()
+         run: |
+-          aws sagemaker update-model-package --model-package-arn "${{ inputs.package_arn }}" --model-approval-status Rejected \
++          aws sagemaker update-model-package --model-package-arn "$PACKAGE_ARN" --model-approval-status Rejected \
+             --approval-description "rollout failed in ${{ github.run_id }}" || true
+diff --git a/.github/workflows/register-model.yml b/.github/workflows/register-model.yml
+new file mode 100644
+index 0000000..e7d28c2
+--- /dev/null
++++ b/.github/workflows/register-model.yml
+@@ -0,0 +1,44 @@
++# Put an adapter trained in the Kaggle notebook into the SageMaker Model Registry as PendingManualApproval.
++# Upload adapter.zip (from the notebook output) to S3 first, e.g. aws s3 cp adapter.zip s3://<ml-bucket>/ct/uploads/adapter.zip
++# Approving the new package in the registry then deploys it automatically (cd-model-auto.yml).
++name: Register notebook model
++
++on:
++  workflow_dispatch:
++    inputs:
++      environment: { type: choice, options: [production, staging], default: production }
++      adapter_s3_uri: { description: "s3://.../adapter.zip", required: true }
++      metrics_json: { description: "Optional: s3:// or empty. Evaluation numbers to store with the package", required: false }
++
++permissions:
++  contents: read
++  id-token: write
++
++jobs:
++  register:
++    runs-on: ubuntu-latest
++    environment: ${{ inputs.environment }}
++    env:
++      ADAPTER_URI: ${{ inputs.adapter_s3_uri }}
++      METRICS_URI: ${{ inputs.metrics_json }}
++    steps:
++      - name: Check the inputs
++        run: '[[ "$ADAPTER_URI" =~ ^s3://[a-z0-9.-]+/[A-Za-z0-9._/-]+\.zip$ ]] || { echo "::error::adapter_s3_uri must be s3://bucket/key.zip"; exit 1; }'
++      - uses: actions/checkout@v4
++      - uses: actions/setup-python@v5
++        with: { python-version: "3.12" }
++      - run: pip install -r mlops/requirements.txt
++      - uses: aws-actions/configure-aws-credentials@v4
++        with:
++          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
++          aws-region: ${{ vars.AWS_REGION }}
++      - name: Register
++        working-directory: mlops
++        run: |
++          tag=$(aws ecr describe-images --repository-name driftguard/serving --query 'sort_by(imageDetails,&imagePushedAt)[-1].imageTags[0]' --output text)
++          [ "$tag" != "None" ] || { echo "::error::No serving image in ECR yet. Run the CD pipeline workflow first."; exit 1; }
++          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com"
++          args=()
++          if [ -n "$METRICS_URI" ]; then aws s3 cp "$METRICS_URI" /tmp/metrics.json --only-show-errors; args+=(--metrics-json /tmp/metrics.json); fi
++          python -m driftguard_mlops.cli register-adapter --adapter "$ADAPTER_URI" --s3-prefix "s3://${{ vars.ML_BUCKET }}/ct/adapters" \
++            --inference-image "$registry/driftguard/serving:$tag" --git-sha "${{ github.sha }}" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+diff --git a/.gitignore b/.gitignore
+index 716efc1..8e87ecd 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -21,6 +21,7 @@ infra/terraform/*.hcl
+ mlops/work/
+ mlops/registry/
+ backend/feedback/
++backend/models/llms/adapter/
+ *.egg-info/
+ .ruff_cache/
+ .DS_Store
+diff --git a/Makefile b/Makefile
+index bddaf81..ff8a1f3 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,4 @@
+-.PHONY: help install test test-backend test-mlops lint run-backend run-frontend up ct-smoke tf-fmt
++.PHONY: help install-llm install-adapter install test test-backend test-mlops lint run-backend run-frontend up ct-smoke tf-fmt
+ help:
+ 	@grep -E '^[a-z-]+:' Makefile | cut -d: -f1 | tr '\n' ' '; echo
+ 
+@@ -6,6 +6,11 @@ install:
+ 	pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" && pip install -r backend/requirements.txt -r mlops/requirements.txt
+ 	cd frontend && npm ci
+ 
++install-llm:  ## packages for running the interpreter model inside the API
++	pip install -r backend/requirements-llm.txt
++install-adapter:  ## make install-adapter ZIP=adapter.zip
++	cd backend && python -m models.llms.drift_interpreter --install-adapter $(ZIP)
++
+ test: test-backend test-mlops
+ test-backend:
+ 	cd backend && python -m pytest -q
+diff --git a/README.md b/README.md
+index 8efdf1c..8c4fe90 100644
+--- a/README.md
++++ b/README.md
+@@ -67,6 +67,8 @@ Environment variables, see `backend/.env.example` for the full list.
+ | `COLLECT_TRAINING_DATA` | `false` | Store numeric summaries and model output for training. Opt-in |
+ | `FEEDBACK_DIR` / `FEEDBACK_S3_URI` | local dir / empty | Where feedback is written |
+ | `INTERPRETER_ENDPOINT_NAME` / `INTERPRETER_URL` | empty | Remote interpreter (SageMaker or HTTP) |
++| `UPLOADS_S3_URI` | empty | Copy uploaded inputs to S3 (raw data; see docs/SECURITY.md) |
++| `INTERPRETER_ADAPTER_DIR` | `models/llms/adapter` | Local interpreter: LoRA adapter folder from the training notebook (see INTEGRATION_GUIDE 4c) |
+ | `APP_VERSION` | `dev` | Shown by `/api/health`, set to the git sha in CI |
+ 
+ Frontend: `VITE_API_BASE_URL` (empty in development).
+diff --git a/backend/.env.example b/backend/.env.example
+index c4c5c8d..85b6019 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -26,3 +26,19 @@ APP_VERSION=dev
+ INTERPRETER_ENDPOINT_NAME=
+ INTERPRETER_URL=
+ INTERPRETER_TIMEOUT_S=60
++# Local interpreter (models/llms/drift_interpreter.py). Needs: pip install -r requirements-llm.txt
++# Folder from the training notebook (adapter files + driftguard_contract.json). Default: models/llms/adapter
++INTERPRETER_ADAPTER_DIR=
++INTERPRETER_BASE_MODEL=
++INTERPRETER_DEVICE=auto
++INTERPRETER_MAX_NEW_TOKENS=1200
++INTERPRETER_MAX_PROMPT_TOKENS=4096
++# Send the model the same input shape it was trained on (flagged features only, at most 7). See the module docstring.
++INTERPRETER_MATCH_TRAINING_VIEW=true
++INTERPRETER_MAX_FEATURES=7
++# Reject answers whose severity / drift_detected differ from the detector's
++INTERPRETER_ENFORCE_CONSISTENCY=true
++INTERPRETER_ALLOW_UNTRAINED_MODALITIES=false
++
++# Copy every uploaded ZIP / file set to S3 (raw user data, see docs/SECURITY.md). Empty = off. Terraform sets this on ECS.
++UPLOADS_S3_URI=
+diff --git a/backend/Dockerfile b/backend/Dockerfile
+index 42f0115..11ed71a 100644
+--- a/backend/Dockerfile
++++ b/backend/Dockerfile
+@@ -3,6 +3,7 @@ FROM python:3.12-slim AS base
+ 
+ ARG APP_VERSION=dev
+ ARG INSTALL_EXTRAS=false
++ARG INSTALL_LLM=false
+ 
+ ENV PYTHONUNBUFFERED=1 \
+     PYTHONDONTWRITEBYTECODE=1 \
+@@ -20,7 +21,7 @@ RUN apt-get update \
+ 
+ WORKDIR /app
+ 
+-COPY requirements.txt ./
++COPY requirements.txt requirements-llm.txt ./
+ 
+ # CPU-only torch keeps this fast and small. The drift models do not need a GPU.
+ RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
+@@ -28,6 +29,7 @@ RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
+  && if [ "$INSTALL_EXTRAS" = "true" ]; then \
+       pip install transformers torchvision soundfile librosa vaderSentiment langdetect jsonschema tqdm; \
+     fi \
++ && if [ "$INSTALL_LLM" = "true" ]; then pip install -r requirements-llm.txt; fi \
+  && python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"
+ 
+ COPY . .
+diff --git a/backend/config.py b/backend/config.py
+index 7709e1b..8ec253e 100644
+--- a/backend/config.py
++++ b/backend/config.py
+@@ -27,6 +27,8 @@ class Settings:
+         self.feedback_dir = Path(os.getenv("FEEDBACK_DIR", str(BASE_DIR / "feedback")))
+         self.feedback_s3_uri = os.getenv("FEEDBACK_S3_URI") or None   # e.g. s3://bucket/prefix
+         self.collect_training_data = _bool("COLLECT_TRAINING_DATA", False)
++        # Copy of every uploaded ZIP / file set for audit and future training data. Off unless set. See services/upload_store.py.
++        self.uploads_s3_uri = os.getenv("UPLOADS_S3_URI") or None     # e.g. s3://bucket/uploads
+         self.app_version = os.getenv("APP_VERSION", "dev")
+ 
+     @property
+diff --git a/backend/models/llms/drift_interpreter.py b/backend/models/llms/drift_interpreter.py
+new file mode 100644
+index 0000000..b72c97e
+--- /dev/null
++++ b/backend/models/llms/drift_interpreter.py
+@@ -0,0 +1,481 @@
++"""Runs the fine-tuned DriftGuard interpreter LLM on the output of a drift detector.
++
++The pipeline (services/pipeline.py -> services/llm_service.py) imports this file by name and calls
++
++    interpret_drift(input_data: dict) -> dict
++
++where ``input_data`` is what ``llm_service.build_llm_input()`` produces from a ``detect_drift()`` result. The returned dict
++matches ``schemas.LLMInterpretation``. Any failure raises, and the app then shows the reason and no interpretation
++(it never invents one).
++
++Two ways to run the model (first match wins):
++
++1. Remote  - INTERPRETER_ENDPOINT_NAME (SageMaker) or INTERPRETER_URL (HTTP), via models/llms/remote_client.py.
++2. Local   - the LoRA adapter folder produced by the training notebook (driftguard_qwen35_finetune_kaggle.ipynb),
++             by default ``backend/models/llms/adapter/``. The folder must contain adapter_model.safetensors,
++             adapter_config.json, the tokenizer files and driftguard_contract.json (the notebook writes all of them).
++             The base model is downloaded from the Hugging Face Hub on first use unless INTERPRETER_BASE_MODEL points to a
++             local copy. Needs ``pip install -r requirements-llm.txt``.
++
++Setup (from the backend folder):
++
++    pip install -r requirements-llm.txt
++    python -m models.llms.drift_interpreter --install-adapter adapter.zip      # validates and copies it into place
++    python -m models.llms.drift_interpreter --check                            # READY / NOT READY with the reason
++
++Command line (same input the app would build, without starting the API):
++
++    python -m models.llms.drift_interpreter --type tabular --reference path/ref --production path/prod
++    python -m models.llms.drift_interpreter --input drift_result.json --type vision
++    python -m models.llms.drift_interpreter --input llm_input.json --save interpretation.json
++
++Environment (all optional, read on every call):
++  INTERPRETER_ADAPTER_DIR            adapter folder (default: models/llms/adapter next to this file)
++  INTERPRETER_BASE_MODEL             override the base model id/path stored in driftguard_contract.json
++  INTERPRETER_DEVICE                 auto (default) | cpu | cuda
++  INTERPRETER_MAX_NEW_TOKENS         default 1200 (the dataset's answers are up to ~3,000 characters)
++  INTERPRETER_MAX_PROMPT_TOKENS      default 4096; flagged features are dropped from the tail until the prompt fits
++  INTERPRETER_MATCH_TRAINING_VIEW    default true. Send the model the same shape of input it was trained on (see below)
++  INTERPRETER_MAX_FEATURES           default 7 (the training inputs hold at most 7 feature rows)
++  INTERPRETER_ALLOW_UNTRAINED_MODALITIES  default false. Refuse data types missing from the contract's "modalities" list
++  INTERPRETER_ENFORCE_CONSISTENCY    default true. Reject an answer whose severity / drift_detected differ from the detector
++  INTERPRETER_ENDPOINT_NAME, INTERPRETER_URL, INTERPRETER_TIMEOUT_S   remote mode (see remote_client.py)
++
++Why the "training view": the training inputs keep only the flagged feature rows (at most 7, highest score first, with
++features_truncated=true) and omit a few metadata keys the real detectors add. Sending the full 26-56 rows would put the
++model far outside what it learned and make the prompt several times longer. The verdict (``overall``, ``metrics``,
++``warnings``, ``total_features``) is never changed.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import logging
++import os
++import shutil
++import sys
++import threading
++import zipfile
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++
++log = logging.getLogger("driftguard.interpreter")
++
++HERE = Path(__file__).resolve().parent
++CONTRACT_FILE = "driftguard_contract.json"       # written next to the adapter by the training notebook
++MODEL_CONFIG_FILE = "model_config.json"          # written by mlops/driftguard_mlops/train.py
++REQUIRED_KEYS = ("overall_conclusion", "drift_assessment", "findings", "possible_causes", "recommendations", "limitations")
++
++# Used only when the adapter folder has no contract. Keep identical to mlops/driftguard_mlops/prompting.SYSTEM_PROMPT
++# (a test in mlops/tests enforces it).
++FALLBACK_SYSTEM_PROMPT = (
++    "You interpret data drift detection results. You receive JSON with numeric drift results and metadata. "
++    "Reply with ONE JSON object and nothing else, with keys: overall_conclusion (string), "
++    "drift_assessment {drift_detected (bool), severity (string), confidence (string)}, "
++    "findings (list), possible_causes (list), recommendations (list), limitations (list). "
++    "Use only numbers and feature names that appear in the input. Never invent values. "
++    "Keep the severity and the drift_detected flag consistent with the input. State uncertainty in limitations."
++)
++
++# Metadata the real detectors add that the training inputs never contained.
++METADATA_NOT_IN_TRAINING = ("drift_type_methods", "inference_details", "experiment_id")
++
++_LOAD_LOCK = threading.Lock()
++_GEN_LOCK = threading.Lock()                     # one generation at a time: the model is shared by all jobs
++_BUNDLE: Dict[str, Any] = {}                     # {"key": (adapter_dir, base, device), "tok", "model", "meta", "device"}
++
++
++# --------------------------------------------------------------------------------------------- configuration
++def _env(name: str, default: str = "") -> str:
++    v = os.getenv(name)
++    return v.strip() if v and v.strip() else default
++
++
++def _env_int(name: str, default: int) -> int:
++    try:
++        return int(_env(name, str(default)))
++    except ValueError:
++        return default
++
++
++def _env_bool(name: str, default: bool) -> bool:
++    return _env(name, str(default)).lower() in ("1", "true", "yes", "on")
++
++
++def adapter_dir() -> Path:
++    return Path(_env("INTERPRETER_ADAPTER_DIR", str(HERE / "adapter"))).expanduser()
++
++
++def remote_configured() -> bool:
++    return bool(_env("INTERPRETER_ENDPOINT_NAME") or _env("INTERPRETER_URL"))
++
++
++# --------------------------------------------------------------------------------------------- helpers shared by both modes
++def norm_sev(s: Any) -> str:
++    """medium and moderate are the same level (same rule as mlops contracts.norm_sev)."""
++    s = str(s or "").lower()
++    return "medium" if s == "moderate" else s
++
++
++def compact(obj: Any) -> str:
++    """Exactly how the training user turn was serialised (mlops prompting.compact)."""
++    return json.dumps(obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
++
++
++def extract_json(text: str) -> Optional[Dict[str, Any]]:
++    """First balanced {...} object in the text, or None. Tolerates code fences and prose around it."""
++    if not text:
++        return None
++    start = text.find("{")
++    while start != -1:
++        depth, in_str, esc = 0, False, False
++        for i in range(start, len(text)):
++            ch = text[i]
++            if in_str:
++                if esc:
++                    esc = False
++                elif ch == "\\":
++                    esc = True
++                elif ch == '"':
++                    in_str = False
++                continue
++            if ch == '"':
++                in_str = True
++            elif ch == "{":
++                depth += 1
++            elif ch == "}":
++                depth -= 1
++                if depth == 0:
++                    try:
++                        obj = json.loads(text[start:i + 1])
++                        return obj if isinstance(obj, dict) else None
++                    except ValueError:
++                        break
++        start = text.find("{", start + 1)
++    return None
++
++
++def _score(f: Dict[str, Any]) -> float:
++    s = f.get("score")
++    return float(s) if isinstance(s, (int, float)) and not isinstance(s, bool) else 0.0
++
++
++def prepare_input(input_data: Dict[str, Any], max_features: Optional[int] = None, match_training_view: Optional[bool] = None) -> Dict[str, Any]:
++    """Return the dict the model will see. Never touches overall / metrics / warnings / total_features."""
++    if not isinstance(input_data, dict) or not input_data:
++        raise ValueError("interpret_drift needs the drift result dict built by llm_service.build_llm_input")
++    if match_training_view is None:
++        match_training_view = _env_bool("INTERPRETER_MATCH_TRAINING_VIEW", True)
++    out = dict(input_data)
++    feats = [f for f in (input_data.get("features") or []) if isinstance(f, dict)]
++    out.setdefault("total_features", len(feats))
++    if not match_training_view:
++        return out
++    limit = max_features if max_features is not None else _env_int("INTERPRETER_MAX_FEATURES", 7)
++    flagged = sorted((f for f in feats if f.get("drift_detected")), key=lambda f: -_score(f))   # stable: ties keep detector order
++    kept = flagged[:max(0, limit)]
++    out["features"] = kept
++    out["features_truncated"] = bool(input_data.get("features_truncated")) or len(kept) < len(feats)
++    md = input_data.get("metadata")
++    if isinstance(md, dict):
++        out["metadata"] = {k: v for k, v in md.items() if k not in METADATA_NOT_IN_TRAINING}
++    return out
++
++
++def check_output(parsed: Any, input_data: Dict[str, Any], enforce: Optional[bool] = None) -> Dict[str, Any]:
++    """Readable errors for a bad answer. The app validates the full schema again afterwards."""
++    if not isinstance(parsed, dict):
++        raise RuntimeError("The interpreter model did not return a JSON object.")
++    missing = [k for k in REQUIRED_KEYS if k not in parsed]
++    da = parsed.get("drift_assessment")
++    if missing or not isinstance(da, dict) or not isinstance(parsed.get("overall_conclusion"), str):
++        raise RuntimeError(f"The interpreter answer is missing required fields: {missing or ['drift_assessment/overall_conclusion']}.")
++    if enforce is None:
++        enforce = _env_bool("INTERPRETER_ENFORCE_CONSISTENCY", True)
++    overall = input_data.get("overall") or {}
++    if enforce:
++        if overall.get("severity") is not None and norm_sev(da.get("severity")) != norm_sev(overall["severity"]):
++            raise RuntimeError(f"The interpreter answer says severity '{da.get('severity')}' but the detector reported '{overall['severity']}'. "
++                               "Answer discarded (set INTERPRETER_ENFORCE_CONSISTENCY=false to see it anyway).")
++        if overall.get("drift_detected") is not None and bool(da.get("drift_detected")) != bool(overall["drift_detected"]):
++            raise RuntimeError("The interpreter answer contradicts the detector's drift_detected flag. Answer discarded "
++                               "(set INTERPRETER_ENFORCE_CONSISTENCY=false to see it anyway).")
++    return parsed
++
++
++# --------------------------------------------------------------------------------------------- local model
++def _read_meta(folder: Path) -> Dict[str, Any]:
++    """What the model was trained with. Notebook contract first, then the mlops train.py model_config.json."""
++    contract = folder / CONTRACT_FILE
++    if contract.is_file():
++        c = json.loads(contract.read_text(encoding="utf-8"))
++        return {"base_model": c["base_model"], "revision": c.get("base_model_revision"), "system_prompt": c.get("system_prompt") or FALLBACK_SYSTEM_PROMPT,
++                "template_kwargs": c.get("chat_template_kwargs", {"enable_thinking": False}), "eos_ids": c.get("eos_ids") or [], "source": CONTRACT_FILE,
++                "modalities": [m for m in c.get("modalities") or [] if m and m != "unknown"] or None}
++    cfg = folder / MODEL_CONFIG_FILE
++    if cfg.is_file():
++        c = json.loads(cfg.read_text(encoding="utf-8"))
++        return {"base_model": c["base_model_id"], "revision": None, "system_prompt": FALLBACK_SYSTEM_PROMPT, "template_kwargs": {}, "eos_ids": [], "source": MODEL_CONFIG_FILE, "modalities": None}
++    raise RuntimeError(f"No {CONTRACT_FILE} or {MODEL_CONFIG_FILE} in {folder}. Copy the whole adapter folder from the training notebook output.")
++
++
++def check_modality(meta: Dict[str, Any], dataset_type: Optional[str]) -> None:
++    """The model must not interpret data types it was never trained on (set INTERPRETER_ALLOW_UNTRAINED_MODALITIES=true to override)."""
++    mods = meta.get("modalities")
++    if mods and dataset_type and dataset_type not in mods and not _env_bool("INTERPRETER_ALLOW_UNTRAINED_MODALITIES", False):
++        raise RuntimeError(f"The interpreter model was trained on {', '.join(mods)} only, not on '{dataset_type}'. No interpretation is given for this data type.")
++
++
++def _pick_device() -> str:
++    import torch
++    want = _env("INTERPRETER_DEVICE", "auto").lower()
++    if want in ("cpu", "cuda"):
++        return want
++    return "cuda" if torch.cuda.is_available() else "cpu"
++
++
++def load_model() -> Dict[str, Any]:
++    """Load base model + adapter once per process (merged for speed). Thread-safe. Raises RuntimeError with a readable message."""
++    folder = adapter_dir()
++    key = (str(folder), _env("INTERPRETER_BASE_MODEL"), _env("INTERPRETER_DEVICE", "auto"))
++    if _BUNDLE.get("key") == key:
++        return _BUNDLE
++    with _LOAD_LOCK:
++        if _BUNDLE.get("key") == key:
++            return _BUNDLE
++        if not folder.is_dir():
++            raise RuntimeError(f"No interpreter model configured. Put the adapter folder at {folder} (or set INTERPRETER_ADAPTER_DIR), "
++                               "or set INTERPRETER_ENDPOINT_NAME / INTERPRETER_URL to use a remote model.")
++        meta = _read_meta(folder)
++        try:
++            import torch
++            from peft import PeftModel
++            from transformers import AutoModelForCausalLM, AutoTokenizer
++        except ImportError as e:
++            raise RuntimeError(f"Local interpreter needs extra packages ({e.name} is missing). Run: pip install -r requirements-llm.txt")
++        try:
++            device = _pick_device()
++            if device == "cuda":
++                dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
++            else:
++                dtype = torch.float32
++            base = _env("INTERPRETER_BASE_MODEL", meta["base_model"])
++            tok = AutoTokenizer.from_pretrained(folder if (folder / "tokenizer_config.json").is_file() else base)
++            rev = None if _env("INTERPRETER_BASE_MODEL") else meta["revision"]
++            try:
++                model = AutoModelForCausalLM.from_pretrained(base, revision=rev, dtype=dtype)
++            except Exception:                         # same fallback as the training notebook (Qwen3.5 is a multimodal checkpoint)
++                from transformers import AutoModelForImageTextToText
++                model = AutoModelForImageTextToText.from_pretrained(base, revision=rev, dtype=dtype)
++            model = PeftModel.from_pretrained(model, str(folder)).merge_and_unload()
++            model = model.to(device).eval()
++        except Exception as e:
++            import transformers
++            hint = f" (installed transformers {transformers.__version__}; Qwen3.5 needs >= 5)" if int(transformers.__version__.split(".")[0]) < 5 else ""
++            raise RuntimeError(f"Could not load the interpreter model: {type(e).__name__}: {str(e)[:300]}{hint}")
++        eos = sorted({int(i) for i in meta["eos_ids"] if i is not None} | ({int(tok.eos_token_id)} if tok.eos_token_id is not None else set()))
++        _BUNDLE.clear()
++        _BUNDLE.update(key=key, tok=tok, model=model, meta=meta, device=device, eos_ids=eos)
++        log.info("Interpreter loaded: base=%s adapter=%s device=%s meta=%s", base, folder, device, meta["source"])
++        return _BUNDLE
++
++
++def warmup() -> None:
++    """Optional: call at startup so the first user job does not pay the model load time."""
++    if not remote_configured():
++        load_model()
++
++
++def _render(bundle: Dict[str, Any], payload: Dict[str, Any]) -> str:
++    meta = bundle["meta"]
++    msgs = [{"role": "system", "content": meta["system_prompt"]}, {"role": "user", "content": compact(payload)}]
++    return bundle["tok"].apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **meta["template_kwargs"])
++
++
++def _fit_prompt(bundle: Dict[str, Any], payload: Dict[str, Any]) -> str:
++    """Render the prompt; drop the lowest-ranked feature rows until it fits the token budget."""
++    budget = _env_int("INTERPRETER_MAX_PROMPT_TOKENS", 4096)
++    tok, payload = bundle["tok"], dict(payload)
++    while True:
++        text = _render(bundle, payload)
++        n = len(tok(text, add_special_tokens=False)["input_ids"])
++        if n <= budget:
++            return text
++        if not payload.get("features"):
++            raise RuntimeError(f"The drift result is too large for the interpreter ({n} prompt tokens, limit {budget}). "
++                               "Raise INTERPRETER_MAX_PROMPT_TOKENS if you really want to send it.")
++        payload["features"] = payload["features"][:-1]
++        payload["features_truncated"] = True
++
++
++def _generate(bundle: Dict[str, Any], prompt: str) -> str:
++    import torch
++    tok, model = bundle["tok"], bundle["model"]
++    max_new = _env_int("INTERPRETER_MAX_NEW_TOKENS", 1200)
++    enc = tok(prompt, return_tensors="pt", add_special_tokens=False).to(bundle["device"])
++    with _GEN_LOCK, torch.no_grad():
++        out = model.generate(**enc, max_new_tokens=max_new, do_sample=False, eos_token_id=bundle["eos_ids"] or None,
++                             pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
++    new = out[0, enc["input_ids"].shape[1]:]
++    if len(new) and int(new[-1]) not in bundle["eos_ids"]:
++        raise RuntimeError(f"The interpreter answer was cut off after {len(new)} tokens. Raise INTERPRETER_MAX_NEW_TOKENS.")
++    return tok.decode(new, skip_special_tokens=True).strip()
++
++
++def _run_local(payload: Dict[str, Any]) -> Dict[str, Any]:
++    bundle = load_model()
++    check_modality(bundle["meta"], payload.get("dataset_type"))
++    raw = _generate(bundle, _fit_prompt(bundle, payload))
++    parsed = extract_json(raw)
++    if parsed is None:
++        raise RuntimeError(f"The interpreter model did not return JSON. Start of its output: {raw[:200]!r}")
++    return parsed
++
++
++# --------------------------------------------------------------------------------------------- entry point used by the app
++def interpret_drift(input_data: Dict[str, Any]) -> Dict[str, Any]:
++    payload = prepare_input(input_data)
++    if remote_configured():
++        from models.llms.remote_client import invoke_remote
++        parsed = invoke_remote(payload)
++    else:
++        parsed = _run_local(payload)
++    return check_output(parsed, input_data)
++
++
++# --------------------------------------------------------------------------------------------- setup helpers
++ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "tokenizer_config.json", CONTRACT_FILE)
++
++
++def install_adapter(src: str, dest: Optional[Path] = None) -> Path:
++    """Put the notebook's adapter.zip (or an unzipped folder) where the app looks for it. Validates before replacing anything."""
++    dest = Path(dest) if dest else adapter_dir()
++    src_p = Path(src).expanduser()
++    if not src_p.exists():
++        raise RuntimeError(f"{src_p} does not exist")
++    tmp = dest.parent / f".{dest.name}.incoming"
++    shutil.rmtree(tmp, ignore_errors=True)
++    tmp.mkdir(parents=True)
++    try:
++        if src_p.is_dir():
++            shutil.copytree(src_p, tmp, dirs_exist_ok=True)
++        elif zipfile.is_zipfile(src_p):
++            with zipfile.ZipFile(src_p) as z:
++                for n in z.namelist():
++                    if n.startswith("/") or ".." in Path(n).parts:
++                        raise RuntimeError(f"unsafe path in zip: {n}")
++                z.extractall(tmp)
++        else:
++            raise RuntimeError("Give the adapter.zip from the training notebook, or its unzipped folder.")
++        kids = list(tmp.iterdir())
++        root = kids[0] if len(kids) == 1 and kids[0].is_dir() else tmp          # tolerate one wrapping folder
++        missing = [f for f in ADAPTER_FILES if not (root / f).is_file()]
++        if missing:
++            raise RuntimeError(f"The adapter is incomplete, missing: {missing}. Use the whole adapter.zip from the notebook output.")
++        _read_meta(root)                                                         # contract must parse
++        shutil.rmtree(dest, ignore_errors=True)
++        shutil.move(str(root), str(dest))
++    finally:
++        shutil.rmtree(tmp, ignore_errors=True)
++    _BUNDLE.clear()                                                              # a running process reloads on the next job
++    return dest
++
++
++def check_setup() -> List[str]:
++    """Human-readable status lines. A line starting with 'PROBLEM' means the interpreter will not work as configured."""
++    from importlib import metadata, util
++    out: List[str] = []
++    if remote_configured():
++        out.append(f"mode: remote ({'SageMaker endpoint ' + _env('INTERPRETER_ENDPOINT_NAME') if _env('INTERPRETER_ENDPOINT_NAME') else _env('INTERPRETER_URL')})")
++        return out
++    folder = adapter_dir()
++    out.append(f"mode: local, adapter folder {folder}")
++    if not folder.is_dir():
++        return out + [f"PROBLEM no adapter there. Run: python -m models.llms.drift_interpreter --install-adapter adapter.zip"]
++    missing = [f for f in ADAPTER_FILES if not (folder / f).is_file()]
++    if missing:
++        return out + [f"PROBLEM adapter folder is missing {missing}"]
++    meta = _read_meta(folder)
++    out.append(f"adapter ok: base model {meta['base_model']}, trained on {', '.join(meta['modalities']) if meta['modalities'] else 'unknown data types'}")
++    versions = {}
++    for pkg in ("torch", "transformers", "peft", "accelerate"):
++        if util.find_spec(pkg) is None:
++            out.append(f"PROBLEM '{pkg}' is not installed. Run: pip install -r requirements-llm.txt")
++        else:
++            versions[pkg] = metadata.version(pkg)
++    if versions:
++        out.append("packages: " + ", ".join(f"{k} {v}" for k, v in versions.items()))
++    tv = versions.get("transformers")
++    if tv and "qwen3.5" in str(meta["base_model"]).lower() and int(tv.split(".")[0]) < 5:
++        out.append(f"PROBLEM transformers {tv} is too old for Qwen3.5 (needs >= 5). Run: pip install -r requirements-llm.txt")
++    return out
++
++
++# --------------------------------------------------------------------------------------------- command line
++def _build_from_folders(dataset_type: str, reference: str, production: str) -> Dict[str, Any]:
++    """Same steps and the same input as the app's pipeline: validate -> detect_drift -> build_llm_input."""
++    from config import get_settings
++    from services.drift_service import run_drift
++    from services.llm_service import build_llm_input
++    from services.validation_service import validate_dataset
++    s = get_settings()
++    validation = {n: validate_dataset(dataset_type, p) for n, p in (("reference", reference), ("production", production))}
++    bad = [e for n in validation for e in validation[n]["errors"]]
++    if bad:
++        raise SystemExit("Validation failed:\n  " + "\n  ".join(bad))
++    return build_llm_input(dataset_type, validation, run_drift(dataset_type, reference, production, s), s)
++
++
++def main(argv: Optional[List[str]] = None) -> int:
++    ap = argparse.ArgumentParser(description="Run the DriftGuard interpreter LLM on a drift detection result.")
++    ap.add_argument("--type", choices=["tabular", "text", "vision", "timeseries", "audio"], help="dataset type (needed with --reference/--production, or when --input is a raw detect_drift result)")
++    ap.add_argument("--reference", help="folder with the reference data")
++    ap.add_argument("--production", help="folder with the production data")
++    ap.add_argument("--input", help="JSON file: either the LLM input (has dataset_type) or a raw detect_drift() result")
++    ap.add_argument("--save", help="write the interpretation JSON here")
++    ap.add_argument("--install-adapter", metavar="ZIP_OR_FOLDER", help="copy the notebook's adapter.zip into the folder the app reads, then exit")
++    ap.add_argument("--check", action="store_true", help="report whether the interpreter is ready (adapter files, packages, versions) without loading the model, then exit")
++    a = ap.parse_args(argv)
++    if a.install_adapter:
++        try:
++            print(f"Adapter installed in {install_adapter(a.install_adapter)}")
++        except RuntimeError as e:
++            print(f"Install failed: {e}", file=sys.stderr)
++            return 1
++        a.check = True
++    if a.check:
++        lines = check_setup()
++        print("\n".join(lines))
++        bad = any(l.startswith("PROBLEM") for l in lines)
++        print("NOT READY" if bad else "READY")
++        return 1 if bad else 0
++    sys.path.insert(0, str(HERE.parents[1]))          # make `config`, `services`, ... importable when run with -m from anywhere
++    if a.reference or a.production:
++        if not (a.reference and a.production and a.type):
++            ap.error("--reference, --production and --type go together")
++        data = _build_from_folders(a.type, a.reference, a.production)
++    elif a.input:
++        data = json.loads(Path(a.input).read_text(encoding="utf-8"))
++        if "dataset_type" not in data:                 # raw detect_drift() result
++            if not a.type:
++                ap.error("--type is required when --input is a raw detect_drift result")
++            from config import get_settings
++            from services.drift_service import normalize_result
++            from services.llm_service import build_llm_input
++            data = build_llm_input(a.type, {}, normalize_result(data), get_settings())
++    else:
++        ap.error("give --input FILE or --reference/--production/--type")
++    try:
++        result = interpret_drift(data)
++    except Exception as e:
++        print(f"Interpretation failed: {e}", file=sys.stderr)
++        return 1
++    text = json.dumps(result, indent=2, ensure_ascii=False)
++    if a.save:
++        Path(a.save).write_text(text, encoding="utf-8")
++    print(text)
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/backend/requirements-llm.txt b/backend/requirements-llm.txt
+new file mode 100644
+index 0000000..f93e7a5
+--- /dev/null
++++ b/backend/requirements-llm.txt
+@@ -0,0 +1,6 @@
++# Only for running the interpreter LLM inside the API process (local mode). Remote mode (SageMaker / HTTP) does not need it.
++# torch is already in requirements.txt. Qwen3.5 needs transformers >= 5, while mlops/requirements-train.txt pins < 5:
++# keep the two in separate environments.
++transformers>=5.0
++peft>=0.17
++accelerate>=1.0
+diff --git a/backend/services/pipeline.py b/backend/services/pipeline.py
+index 06eb2f7..7a955a2 100644
+--- a/backend/services/pipeline.py
++++ b/backend/services/pipeline.py
+@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
+ 
+ from config import get_settings
+ from services.drift_service import IntegrationError, publish_plots, run_drift
+-from services import feedback_service, telemetry
++from services import feedback_service, telemetry, upload_store
+ from services.llm_service import build_llm_input, run_llm
+ from services.validation_service import check_compatibility, validate_dataset
+ from services.zip_service import ZipError, cleanup, safe_extract
+@@ -99,10 +99,22 @@ def _set(job_id: str, **kw) -> None:
+         _JOBS[job_id].update(kw)
+ 
+ 
++def _store_inputs(job_id: str, dataset_type: str, sources: Dict[str, str], s) -> None:
++    with _LOCK:
++        meta = copy.deepcopy(_JOBS.get(job_id, {}).get("files", {}))
++    res = upload_store.store_job_inputs(job_id, dataset_type, sources, meta, s)
++    telemetry.emit("inputs_stored", job_id=job_id, dataset_type=dataset_type, **{k: v for k, v in res.items() if k != "location"})
++
++
+ def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str]) -> None:
+     s = get_settings()
+     work = Path(workdir)
+     started = time.time()
++    # Copy the original uploads to S3 in parallel with the analysis; joined before the temp folder is deleted.
++    uploader = None
++    if upload_store.enabled(s):
++        uploader = threading.Thread(target=_store_inputs, args=(job_id, dataset_type, sources, s), daemon=True, name=f"store-{job_id}")
++        uploader.start()
+     try:
+         # 1. extract
+         _stage(job_id, "extract", "running")
+@@ -173,6 +185,8 @@ def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str
+         cur = get_job(job_id).get("stage") or "unknown"
+         _fail(job_id, cur, "unexpected_error", f"{type(e).__name__}: {e}")
+     finally:
++        if uploader is not None:
++            uploader.join(timeout=900)
+         cleanup(work)
+ 
+ 
+diff --git a/backend/services/upload_store.py b/backend/services/upload_store.py
+new file mode 100644
+index 0000000..690981e
+--- /dev/null
++++ b/backend/services/upload_store.py
+@@ -0,0 +1,67 @@
++"""Keeps a copy of every uploaded input (ZIP or plain files) in S3.
++
++Enabled by UPLOADS_S3_URI=s3://bucket/prefix (empty = off, nothing is stored). Layout:
++
++    <prefix>/<dataset_type>/<yyyy>/<mm>/<dd>/<job_id>/reference/<file>
++    <prefix>/<dataset_type>/<yyyy>/<mm>/<dd>/<job_id>/production/<file>
++    <prefix>/<dataset_type>/<yyyy>/<mm>/<dd>/<job_id>/manifest.json     (written last: it marks the copy as complete)
++
++These are the users' RAW datasets. The bucket is private and encrypted, and a lifecycle rule deletes them
++(infra/terraform: uploads_retention_days). A storage failure never fails the drift job.
++"""
++import hashlib
++import json
++import logging
++import re
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Dict, List
++
++from config import Settings
++
++log = logging.getLogger("drift.uploads")
++
++
++def enabled(settings: Settings) -> bool:
++    return bool(settings.uploads_s3_uri)
++
++
++def _clean(name: str) -> str:
++    return re.sub(r"[^A-Za-z0-9._-]", "_", Path(name or "file").name)[:120] or "file"
++
++
++def _sha256(path: Path) -> str:
++    h = hashlib.sha256()
++    with open(path, "rb") as f:
++        for chunk in iter(lambda: f.read(1 << 20), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def store_job_inputs(job_id: str, dataset_type: str, sources: Dict[str, str], meta: Dict[str, Any], settings: Settings, s3=None) -> Dict[str, Any]:
++    """Upload the original files of one job. Never raises; returns {"status": "stored"|"failed"|"disabled", ...}."""
++    if not enabled(settings):
++        return {"status": "disabled"}
++    try:
++        if s3 is None:
++            import boto3
++            s3 = boto3.client("s3")
++        bucket, _, prefix = settings.uploads_s3_uri[len("s3://"):].partition("/")
++        now = datetime.now(timezone.utc)
++        base = f"{prefix.strip('/')}/{dataset_type}/{now:%Y/%m/%d}/{job_id}".lstrip("/")
++        extra = {"ServerSideEncryption": "AES256"}
++        files: List[Dict[str, Any]] = []
++        for role in ("reference", "production"):
++            src = Path(sources[role])
++            items = sorted(p for p in src.iterdir() if p.is_file()) if src.is_dir() else [src]
++            for p in items:
++                name = _clean(p.name if src.is_dir() else (meta.get(role, {}).get("name") or p.name))
++                key = f"{base}/{role}/{name}"
++                s3.upload_file(str(p), bucket, key, ExtraArgs=extra)
++                files.append({"role": role, "key": key, "size_bytes": p.stat().st_size, "sha256": _sha256(p)})
++        manifest = {"job_id": job_id, "dataset_type": dataset_type, "stored_at": now.isoformat(), "app_version": settings.app_version, "files": files}
++        s3.put_object(Bucket=bucket, Key=f"{base}/manifest.json", Body=json.dumps(manifest, indent=2).encode(), ContentType="application/json", **extra)
++        return {"status": "stored", "location": f"s3://{bucket}/{base}/", "n_files": len(files)}
++    except Exception as e:                       # storage is best effort: the user's drift report must not depend on it
++        log.warning("Storing uploads for job %s failed: %s: %s", job_id, type(e).__name__, str(e)[:200])
++        return {"status": "failed", "error": f"{type(e).__name__}: {str(e)[:200]}"}
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index c77f07f..dd23403 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -23,3 +23,12 @@ CSV = "a,b,c\n" + "\n".join(f"{i},{i*2},x{i%3}" for i in range(60)) + "\n"
+ def _env(monkeypatch, tmp_path):
+     monkeypatch.setenv("GENERATED_DIR", str(tmp_path / "generated"))
+     monkeypatch.delenv("ENABLE_MOCK_RESULTS", raising=False)
++    for name in ("INTERPRETER_ENDPOINT_NAME", "INTERPRETER_URL", "INTERPRETER_ADAPTER_DIR"):
++        monkeypatch.delenv(name, raising=False)
++
++
++@pytest.fixture(autouse=True)
++def _no_real_interpreter(monkeypatch):
++    """By default tests run as if models/llms/drift_interpreter.py were not installed (no model weights in CI).
++    Tests that fake the module replace this entry; test_interpreter.py removes it to import the real file."""
++    monkeypatch.setitem(sys.modules, "models.llms.drift_interpreter", None)
+diff --git a/backend/tests/test_interpreter.py b/backend/tests/test_interpreter.py
+new file mode 100644
+index 0000000..24798bd
+--- /dev/null
++++ b/backend/tests/test_interpreter.py
+@@ -0,0 +1,304 @@
++"""Tests for models/llms/drift_interpreter.py. No model weights or GPU needed: the model is replaced by a stub."""
++import importlib
++import json
++import sys
++
++import pytest
++
++from config import Settings
++from services import llm_service
++
++
++@pytest.fixture
++def di(monkeypatch):
++    """The real module (conftest hides it from the other tests)."""
++    monkeypatch.delitem(sys.modules, "models.llms.drift_interpreter", raising=False)
++    return importlib.import_module("models.llms.drift_interpreter")     # the same object llm_service imports by name
++
++
++def _feat(name, score, flagged=True, **kw):
++    return {"name": name, "drift_detected": flagged, "severity": "high" if flagged else "none", "score": score,
++            "drift_type": "x", "feature_type": "numeric", "metrics": {"psi": score}, **kw}
++
++
++def _input(n_flagged=10, n_clean=20, severity="high", detected=True):
++    feats = [_feat(f"clean{i}", 0.01, flagged=False) for i in range(n_clean)] + [_feat(f"f{i}", round(0.1 + i / 100, 3)) for i in range(n_flagged)]
++    return {"dataset_type": "tabular", "datasets": {"reference": {"total_rows": 5}, "production": {"total_rows": 5}},
++            "overall": {"drift_detected": detected, "severity": severity, "score": 0.7, "domain_classifier_auc": 0.9},
++            "metrics": {"drifted_features": n_flagged}, "features": feats, "features_truncated": False,
++            "total_features": len(feats), "warnings": ["w"],
++            "metadata": {"method": "m", "experiment_id": "e1", "inference_details": {"a": 1}, "drift_type_methods": {"b": 2}, "schema_version": "1"}}
++
++
++def _answer(severity="high", detected=True):
++    return {"overall_conclusion": "c", "drift_assessment": {"drift_detected": detected, "severity": severity, "confidence": "high"},
++            "findings": ["f"], "possible_causes": [], "recommendations": [], "limitations": []}
++
++
++# ---- input shaping --------------------------------------------------------------------------------------------------
++def test_prepare_input_matches_training_view(di):
++    src = _input()
++    out = di.prepare_input(src)
++    assert [f["name"] for f in out["features"]] == [f"f{i}" for i in range(9, 2, -1)]          # flagged only, highest score first, max 7
++    assert out["features_truncated"] is True and out["total_features"] == 30
++    assert "experiment_id" not in out["metadata"] and "inference_details" not in out["metadata"] and out["metadata"]["method"] == "m"
++    for k in ("overall", "metrics", "warnings", "datasets", "dataset_type"):                      # verdict untouched
++        assert out[k] == src[k]
++    assert len(src["features"]) == 30 and "experiment_id" in src["metadata"]                    # caller's dict not mutated
++
++
++def test_prepare_input_no_flagged_features_gives_empty_list(di):
++    out = di.prepare_input(_input(n_flagged=0, severity="none", detected=False))
++    assert out["features"] == [] and out["features_truncated"] is True
++
++
++def test_prepare_input_can_send_everything(di, monkeypatch):
++    monkeypatch.setenv("INTERPRETER_MATCH_TRAINING_VIEW", "false")
++    out = di.prepare_input(_input())
++    assert len(out["features"]) == 30 and "experiment_id" in out["metadata"]
++
++
++def test_prepare_input_rejects_empty(di):
++    with pytest.raises(ValueError):
++        di.prepare_input({})
++
++
++# ---- prompt parity with training ------------------------------------------------------------------------------------
++def test_compact_matches_training_serialisation(di):
++    assert di.compact({"b": [1, {"z": 1, "a": "é"}], "a": None}) == '{"a":null,"b":[1,{"a":"é","z":1}]}'
++
++
++class _Tok:
++    """Stands in for the HF tokenizer: records the chat messages, counts one token per 4 characters."""
++    pad_token_id, eos_token_id = 0, 1
++
++    def __init__(self):
++        self.msgs, self.kwargs = None, None
++
++    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, **kw):
++        self.msgs, self.kwargs = msgs, kw
++        return "".join(m["content"] for m in msgs)
++
++    def __call__(self, text, add_special_tokens=False, **kw):
++        return {"input_ids": [0] * (len(text) // 4)}
++
++
++def _bundle(system="SYS", kwargs=None):
++    return {"tok": _Tok(), "meta": {"system_prompt": system, "template_kwargs": kwargs if kwargs is not None else {"enable_thinking": False}}}
++
++
++def test_render_uses_contract_system_prompt_and_compact_user_turn(di):
++    b = _bundle()
++    payload = {"b": 1, "a": 2}
++    di._render(b, payload)
++    assert b["tok"].msgs == [{"role": "system", "content": "SYS"}, {"role": "user", "content": '{"a":2,"b":1}'}]
++    assert b["tok"].kwargs == {"enable_thinking": False}
++
++
++def test_fit_prompt_drops_lowest_ranked_features_until_it_fits(di, monkeypatch):
++    b = _bundle()
++    payload = di.prepare_input(_input())
++    full_tokens = len(b["tok"](di._render(b, payload))["input_ids"])
++    monkeypatch.setenv("INTERPRETER_MAX_PROMPT_TOKENS", str(full_tokens - 40))
++    text = di._fit_prompt(b, payload)
++    user = json.loads(b["tok"].msgs[1]["content"])
++    assert 0 < len(user["features"]) < 7 and user["features"][0]["name"] == "f9" and user["features_truncated"] is True
++    assert text
++
++
++def test_fit_prompt_raises_when_nothing_left_to_drop(di, monkeypatch):
++    monkeypatch.setenv("INTERPRETER_MAX_PROMPT_TOKENS", "5")
++    with pytest.raises(RuntimeError, match="too large"):
++        di._fit_prompt(_bundle(), di.prepare_input(_input()))
++
++
++# ---- adapter folder ---------------------------------------------------------------------------------------------------
++def test_read_meta_from_notebook_contract(di, tmp_path):
++    (tmp_path / "driftguard_contract.json").write_text(json.dumps({
++        "base_model": "Qwen/Qwen3.5-0.8B", "base_model_revision": None, "system_prompt": "TRAINED PROMPT",
++        "chat_template_kwargs": {"enable_thinking": False}, "eos_ids": [7, 8]}))
++    m = di._read_meta(tmp_path)
++    assert m["system_prompt"] == "TRAINED PROMPT" and m["template_kwargs"] == {"enable_thinking": False} and m["eos_ids"] == [7, 8]
++
++
++def test_read_meta_from_mlops_model_config(di, tmp_path):
++    (tmp_path / "model_config.json").write_text(json.dumps({"base_model_id": "some/base"}))
++    m = di._read_meta(tmp_path)
++    assert m["base_model"] == "some/base" and m["system_prompt"] == di.FALLBACK_SYSTEM_PROMPT and m["template_kwargs"] == {}
++
++
++def test_read_meta_missing_files_is_readable(di, tmp_path):
++    with pytest.raises(RuntimeError, match="driftguard_contract.json"):
++        di._read_meta(tmp_path)
++
++
++def test_no_adapter_means_clear_failed_status(di, monkeypatch, tmp_path):
++    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(tmp_path / "nope"))
++    r = llm_service.run_llm(_input(), Settings())
++    assert r["status"] == "failed" and r["interpretation"] is None and "No interpreter model configured" in r["message"]
++
++
++# ---- output checks --------------------------------------------------------------------------------------------------
++def test_check_output_accepts_moderate_for_medium(di):
++    assert di.check_output(_answer("moderate"), _input(severity="medium"))
++
++
++@pytest.mark.parametrize("bad", [_answer("low"), _answer("high", False)])
++def test_check_output_rejects_contradiction_with_detector(di, bad):
++    with pytest.raises(RuntimeError, match="detector|drift_detected"):
++        di.check_output(bad, _input())
++
++
++def test_check_output_consistency_can_be_switched_off(di, monkeypatch):
++    monkeypatch.setenv("INTERPRETER_ENFORCE_CONSISTENCY", "false")
++    assert di.check_output(_answer("low"), _input())
++
++
++def test_check_output_rejects_missing_fields(di):
++    with pytest.raises(RuntimeError, match="missing"):
++        di.check_output({"overall_conclusion": "c"}, _input())
++    with pytest.raises(RuntimeError, match="JSON object"):
++        di.check_output(None, _input())
++
++
++def test_extract_json_handles_noise(di):
++    assert di.extract_json('Sure! ```json\n{"a": {"b": "}"}}\n``` done') == {"a": {"b": "}"}}
++    assert di.extract_json("no json") is None and di.extract_json('{"broken": ') is None
++
++
++# ---- end to end through the app's own llm_service ---------------------------------------------------------------------
++def test_local_mode_through_run_llm(di, monkeypatch):
++    seen = {}
++    monkeypatch.setattr(di, "_run_local", lambda payload: seen.setdefault("payload", payload) and _answer())
++    r = llm_service.run_llm(_input(), Settings())
++    assert r["status"] == "ok" and r["interpretation"]["drift_assessment"]["severity"] == "high"
++    assert len(seen["payload"]["features"]) == 7
++
++
++def test_contradicting_answer_becomes_failed_status_not_an_interpretation(di, monkeypatch):
++    monkeypatch.setattr(di, "_run_local", lambda payload: _answer("low"))
++    r = llm_service.run_llm(_input(), Settings())
++    assert r["status"] == "failed" and r["interpretation"] is None and "severity" in r["message"]
++
++
++def test_remote_mode_gets_the_training_view(di, monkeypatch):
++    from models.llms import remote_client
++    got = {}
++    monkeypatch.setenv("INTERPRETER_URL", "http://x")
++    monkeypatch.setattr(remote_client, "invoke_remote", lambda p: got.setdefault("p", p) and _answer())
++    monkeypatch.setattr(di, "_run_local", lambda p: pytest.fail("local model must not run when a remote one is configured"))
++    assert llm_service.run_llm(_input(), Settings())["status"] == "ok"
++    assert len(got["p"]["features"]) == 7 and "experiment_id" not in got["p"]["metadata"]
++
++
++# ---- command line -----------------------------------------------------------------------------------------------------
++def test_cli_with_llm_input_file(di, monkeypatch, tmp_path, capsys):
++    monkeypatch.setattr(di, "_run_local", lambda payload: _answer())
++    src, out = tmp_path / "in.json", tmp_path / "out.json"
++    src.write_text(json.dumps(_input()))
++    assert di.main(["--input", str(src), "--save", str(out)]) == 0
++    assert json.loads(out.read_text())["drift_assessment"]["severity"] == "high"
++    assert "overall_conclusion" in capsys.readouterr().out
++
++
++def test_cli_with_raw_drift_result_needs_type(di, tmp_path):
++    raw = {k: v for k, v in _input().items() if k not in ("dataset_type", "datasets", "total_features", "features_truncated")}
++    src = tmp_path / "raw.json"
++    src.write_text(json.dumps(raw))
++    with pytest.raises(SystemExit):
++        di.main(["--input", str(src)])
++
++
++def test_cli_with_raw_drift_result(di, monkeypatch, tmp_path):
++    monkeypatch.setattr(di, "_run_local", lambda payload: _answer())
++    raw = {k: v for k, v in _input().items() if k not in ("dataset_type", "datasets", "total_features", "features_truncated")}
++    src = tmp_path / "raw.json"
++    src.write_text(json.dumps(raw))
++    assert di.main(["--input", str(src), "--type", "tabular"]) == 0
++
++
++def test_cli_reports_failure_with_exit_code_1(di, monkeypatch, tmp_path, capsys):
++    monkeypatch.setattr(di, "_run_local", lambda payload: _answer("low"))
++    src = tmp_path / "in.json"
++    src.write_text(json.dumps(_input()))
++    assert di.main(["--input", str(src)]) == 1
++    assert "Interpretation failed" in capsys.readouterr().err
++
++
++def test_cli_folder_mode_builds_the_same_input_as_the_app(di, monkeypatch, tmp_path):
++    from conftest import CSV
++    from services import drift_service
++    seen = {}
++    for name in ("ref", "prod"):
++        (tmp_path / name).mkdir()
++        (tmp_path / name / "d.csv").write_text(CSV)
++    fake_drift = drift_service.normalize_result({k: v for k, v in _input().items() if k in ("overall", "metrics", "features", "warnings", "metadata")})
++    monkeypatch.setattr(drift_service, "run_drift", lambda t, r, p, s: fake_drift)
++    monkeypatch.setattr(di, "_run_local", lambda payload: seen.setdefault("p", payload) and _answer())
++    assert di.main(["--type", "tabular", "--reference", str(tmp_path / "ref"), "--production", str(tmp_path / "prod")]) == 0
++    assert seen["p"]["dataset_type"] == "tabular" and seen["p"]["datasets"]["reference"]["total_rows"] == 60 and seen["p"]["total_features"] == 30
++
++
++def test_untrained_modality_is_refused_not_made_up(di, monkeypatch):
++    meta = {"modalities": ["tabular", "text"]}
++    di.check_modality(meta, "tabular")
++    with pytest.raises(RuntimeError, match="timeseries"):
++        di.check_modality(meta, "timeseries")
++    di.check_modality({"modalities": None}, "timeseries")                 # old contract without the list: no guard
++    monkeypatch.setenv("INTERPRETER_ALLOW_UNTRAINED_MODALITIES", "true")
++    di.check_modality(meta, "timeseries")
++
++
++def test_read_meta_reads_modalities(di, tmp_path):
++    (tmp_path / "driftguard_contract.json").write_text(json.dumps({"base_model": "b", "modalities": ["unknown"]}))
++    assert di._read_meta(tmp_path)["modalities"] is None
++    (tmp_path / "driftguard_contract.json").write_text(json.dumps({"base_model": "b", "modalities": ["text", "vision"]}))
++    assert di._read_meta(tmp_path)["modalities"] == ["text", "vision"]
++
++
++def _adapter_dir(root, skip=()):
++    root.mkdir(parents=True, exist_ok=True)
++    for f in ("adapter_config.json", "adapter_model.safetensors", "tokenizer_config.json"):
++        if f not in skip:
++            (root / f).write_text("x")
++    if "driftguard_contract.json" not in skip:
++        (root / "driftguard_contract.json").write_text(json.dumps({"base_model": "Qwen/Qwen3.5-0.8B", "modalities": ["text"]}))
++    return root
++
++
++def test_install_adapter_from_zip_with_wrapping_folder(di, tmp_path, monkeypatch):
++    import zipfile
++    src = _adapter_dir(tmp_path / "adapter")
++    zp = tmp_path / "adapter.zip"
++    with zipfile.ZipFile(zp, "w") as z:
++        for f in src.iterdir():
++            z.write(f, f"adapter/{f.name}")
++    dest = tmp_path / "app" / "adapter"
++    dest.mkdir(parents=True); (dest / "old.txt").write_text("old")
++    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(dest))
++    assert di.install_adapter(str(zp)) == dest
++    assert (dest / "driftguard_contract.json").is_file() and not (dest / "old.txt").exists()
++    assert not (tmp_path / "app" / ".adapter.incoming").exists()
++
++
++def test_install_adapter_rejects_incomplete_and_keeps_old(di, tmp_path, monkeypatch):
++    dest = _adapter_dir(tmp_path / "live")
++    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(dest))
++    bad = _adapter_dir(tmp_path / "bad", skip=("driftguard_contract.json",))
++    with pytest.raises(RuntimeError, match="incomplete"):
++        di.install_adapter(str(bad))
++    assert (dest / "driftguard_contract.json").is_file()                        # the working adapter was not touched
++
++
++def test_check_reports_missing_adapter_and_ready_cli_exit_codes(di, tmp_path, monkeypatch, capsys):
++    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(tmp_path / "none"))
++    assert di.main(["--check"]) == 1 and "NOT READY" in capsys.readouterr().out
++    monkeypatch.setenv("INTERPRETER_URL", "http://x")
++    assert di.main(["--check"]) == 0 and "READY" in capsys.readouterr().out
++
++
++def test_check_flags_missing_packages(di, tmp_path, monkeypatch):
++    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(_adapter_dir(tmp_path / "a")))
++    lines = di.check_setup()
++    assert any("adapter ok" in l and "text" in l for l in lines)
++    assert any(l.startswith("PROBLEM") and "requirements-llm.txt" in l for l in lines)   # torch/transformers/peft are not in the test env
+diff --git a/backend/tests/test_upload_store.py b/backend/tests/test_upload_store.py
+new file mode 100644
+index 0000000..4073a17
+--- /dev/null
++++ b/backend/tests/test_upload_store.py
+@@ -0,0 +1,97 @@
++"""Uploaded inputs are copied to S3 without ever breaking the job."""
++import json
++import time
++
++from fastapi.testclient import TestClient
++
++from config import get_settings
++from conftest import CSV, make_zip
++from main import create_app
++from services import upload_store
++
++
++class FakeS3:
++    def __init__(self, fail=False):
++        self.uploaded, self.objects, self.fail = [], {}, fail
++
++    def upload_file(self, path, bucket, key, ExtraArgs=None):
++        if self.fail:
++            raise RuntimeError("AccessDenied")
++        self.uploaded.append((bucket, key, open(path, "rb").read(), ExtraArgs))
++
++    def put_object(self, Bucket, Key, Body, **kw):
++        self.objects[Key] = json.loads(Body)
++
++
++def _settings(monkeypatch, uri="s3://bkt/uploads"):
++    monkeypatch.setenv("UPLOADS_S3_URI", uri)
++    return get_settings()
++
++
++def test_disabled_by_default():
++    assert upload_store.store_job_inputs("j", "tabular", {}, {}, get_settings()) == {"status": "disabled"}
++
++
++def test_zip_and_plain_files_are_stored_with_manifest(monkeypatch, tmp_path):
++    s = _settings(monkeypatch)
++    ref = tmp_path / "reference.zip"; ref.write_bytes(make_zip({"a.csv": CSV}))
++    prod = tmp_path / "prod_files"; prod.mkdir()
++    (prod / "p1.csv").write_text(CSV); (prod / "p2.csv").write_text(CSV)
++    s3 = FakeS3()
++    res = upload_store.store_job_inputs("job1", "tabular", {"reference": str(ref), "production": str(prod)},
++                                        {"reference": {"name": "my data (v2).zip"}, "production": {}}, s, s3)
++    assert res["status"] == "stored" and res["n_files"] == 3
++    keys = [k for _, k, _, _ in s3.uploaded]
++    assert all(k.startswith("uploads/tabular/") and "/job1/" in k for k in keys)
++    assert any(k.endswith("/reference/my_data__v2_.zip") for k in keys)
++    assert sum("/production/" in k for k in keys) == 2
++    assert all(x[3] == {"ServerSideEncryption": "AES256"} for x in s3.uploaded)
++    man = next(v for k, v in s3.objects.items() if k.endswith("/job1/manifest.json"))
++    assert man["job_id"] == "job1" and len(man["files"]) == 3 and all(len(f["sha256"]) == 64 for f in man["files"])
++
++
++def test_storage_failure_is_reported_not_raised(monkeypatch, tmp_path):
++    s = _settings(monkeypatch)
++    f = tmp_path / "r.zip"; f.write_bytes(b"x")
++    res = upload_store.store_job_inputs("j", "text", {"reference": str(f), "production": str(f)}, {}, s, FakeS3(fail=True))
++    assert res["status"] == "failed" and "AccessDenied" in res["error"]
++
++
++def _mock_drift(monkeypatch):
++    from services import drift_service
++    monkeypatch.setitem(drift_service.DRIFT_MODULES, "tabular", "models.drift_models.tabular_drift_nope")
++    monkeypatch.setenv("ENABLE_MOCK_RESULTS", "true")
++
++
++def _run_job(client):
++    r = client.post("/api/jobs", data={"dataset_type": "tabular"},
++                    files=[("reference", ("r.zip", make_zip({"d.csv": CSV}))), ("production", ("p.zip", make_zip({"d.csv": CSV})))])
++    assert r.status_code == 202
++    jid = r.json()["job_id"]
++    for _ in range(100):
++        j = client.get(f"/api/jobs/{jid}").json()
++        if j["status"] in ("completed", "failed"):
++            return j
++        time.sleep(0.05)
++    raise AssertionError("job did not finish")
++
++
++def test_job_copies_inputs_before_temp_files_are_deleted(monkeypatch):
++    _settings(monkeypatch)
++    _mock_drift(monkeypatch)
++    seen = {}
++    def fake_store(job_id, dataset_type, sources, meta, settings, s3=None):
++        from pathlib import Path
++        seen.update(job_id=job_id, files=sorted(Path(p).name for p in sources.values()), existed=all(Path(p).exists() for p in sources.values()))
++        return {"status": "stored", "n_files": 2}
++    monkeypatch.setattr(upload_store, "store_job_inputs", fake_store)
++    job = _run_job(TestClient(create_app()))
++    assert job["status"] == "completed"
++    assert seen["existed"] and seen["files"] == ["production.zip", "reference.zip"]
++
++
++def test_s3_outage_does_not_fail_the_job(monkeypatch):
++    _settings(monkeypatch)
++    _mock_drift(monkeypatch)
++    monkeypatch.setattr(upload_store, "store_job_inputs", lambda *a, **k: {"status": "failed", "error": "x"})
++    assert _run_job(TestClient(create_app()))["status"] == "completed"
+diff --git a/docs/INTEGRATION_GUIDE.md b/docs/INTEGRATION_GUIDE.md
+index ef40db1..7140fc8 100644
+--- a/docs/INTEGRATION_GUIDE.md
++++ b/docs/INTEGRATION_GUIDE.md
+@@ -220,6 +220,43 @@ def interpret_drift(input_data: dict) -> dict:
+ Environment: `INTERPRETER_ENDPOINT_NAME` (SageMaker, uses the task role) or `INTERPRETER_URL`, plus `INTERPRETER_TIMEOUT_S`.
+ Any failure raises `RuntimeError`; the report then shows `failed` with the message and no interpretation.
+ 
++## 4c. Local fine-tuned interpreter (`drift_interpreter.py`)
++
++`backend/models/llms/drift_interpreter.py` is the `interpret_drift` module the app imports. It runs in one of two modes:
++
++1. **Remote**, if `INTERPRETER_ENDPOINT_NAME` or `INTERPRETER_URL` is set (uses `remote_client.py`).
++2. **Local**, otherwise: loads the base model plus the LoRA adapter from `INTERPRETER_ADAPTER_DIR` (default `backend/models/llms/adapter/`).
++
++Local setup:
++
++```bash
++cd backend
++pip install -r requirements-llm.txt                                        # backend/requirements-llm.txt: transformers>=5, peft, accelerate (torch is in requirements.txt)
++python -m models.llms.drift_interpreter --install-adapter adapter.zip      # validates adapter.zip and copies it to models/llms/adapter/
++python -m models.llms.drift_interpreter --check                            # prints READY, or NOT READY with the reason
++uvicorn main:app --reload                                                  # GET /api/health now shows "llm_script": true
++```
++(`make install-llm` and `make install-adapter ZIP=adapter.zip` do the same from the repo root. For Docker: `docker build --build-arg INSTALL_LLM=true`.)
++
++The adapter folder must contain `adapter_model.safetensors`, `adapter_config.json`, the tokenizer files and `driftguard_contract.json`.
++The system prompt, chat-template flags and stop tokens are read from that contract, so inference matches training.
++The base model is downloaded from the Hugging Face Hub on first use (set `INTERPRETER_BASE_MODEL` to a local folder for offline use).
++The model refuses data types that are not in the contract's `modalities` (the current dataset has no time series), instead of inventing an interpretation.
++The first job pays the model load time. On CPU a job takes minutes, on a GPU seconds.
++
++What the module does to the input (only when `INTERPRETER_MATCH_TRAINING_VIEW=true`, the default): it keeps the flagged feature rows only
++(highest score first, at most `INTERPRETER_MAX_FEATURES`=7, `features_truncated=true`) and drops `drift_type_methods`, `inference_details`
++and `experiment_id` from `metadata`, because the training inputs looked like that. `overall`, `metrics`, `warnings` and `total_features`
++are never changed. After generation it rejects an answer that is not valid JSON, is cut off, lacks a required field, or contradicts the
++detector's `severity` / `drift_detected`. The app then shows the reason and no interpretation.
++
++Run it without the API:
++
++```bash
++python -m models.llms.drift_interpreter --type tabular --reference ref_dir --production prod_dir
++python -m models.llms.drift_interpreter --input llm_input.json --save interpretation.json
++```
++
+ ## 5. API summary
+ 
+ | Method | Path | Notes |
+diff --git a/docs/MLOPS.md b/docs/MLOPS.md
+index bcd8066..b714fc3 100644
+--- a/docs/MLOPS.md
++++ b/docs/MLOPS.md
+@@ -102,6 +102,29 @@ These measure whether the interpreter **stays faithful to the numbers**. They do
+ 
+ A model that passes is registered as `PendingManualApproval` with its metrics, gate report, base model, hyperparameters and git sha. SNS tells you (EventBridge rule). Approving happens in the `cd-model.yml` job: it is bound to the GitHub environment `model-approval-<env>`, which has required reviewers. Approving the job marks the package `Approved` and starts the rollout.
+ 
++### Automatic rollout when a package is approved
++
++Besides the GitHub-environment approval above, you can approve **in the registry** (SageMaker Studio, console, or
++`aws sagemaker update-model-package --model-package-arn <arn> --model-approval-status Approved`). With `auto_deploy_on_approval = true` in
++Terraform, an EventBridge rule sends `repository_dispatch` (`model-approved`) to GitHub, and `cd-model-auto.yml` runs the same rollout below
++without a second approval. Setup:
++
++1. Create a fine-grained GitHub token with **Contents: write** on this repo only.
++2. `terraform apply -var-file=environments/<env>.tfvars -var auto_deploy_on_approval=true -var github_dispatch_token=...` (or `TF_VAR_github_dispatch_token`).
++3. Create the GitHub environment `model-deploy-<env>` (no reviewers needed; approval already happened in the registry).
++
++The deploy is idempotent: a package already on the endpoint (tag `deployed_to`) is skipped, so duplicate events and the manual path do not deploy twice.
++Only packages of the interpreter's model group are accepted. Anyone who can approve a package in the registry can now put a model into production: restrict
++`sagemaker:UpdateModelPackage` accordingly.
++
++### Models trained in the Kaggle notebook
++
++1. Upload the notebook's `adapter.zip` to S3 (`aws s3 cp adapter.zip s3://<ml-bucket>/ct/uploads/adapter.zip`).
++2. Run the **Register notebook model** workflow with that URI. It checks the adapter (needs `driftguard_contract.json`), packs `model.tar.gz`, and registers a
++   `PendingManualApproval` package with the serving image. Locally: `python -m driftguard_mlops.cli register-adapter --adapter adapter.zip --s3-prefix s3://<bucket>/ct/adapters --inference-image <ecr>/driftguard/serving:<tag>`.
++3. Approve the package. The rollout above starts. The serving container reads the system prompt, chat-template flags, stop tokens and trained data types from the contract,
++   so it prompts the model exactly as in training, and it refuses data types the model was not trained on (currently: no time series).
++
+ ## Rollout
+ 
+ 1. New model, endpoint config and (for an existing endpoint) a **canary**: 10% of capacity for 5 minutes (configurable).
+diff --git a/docs/SECURITY.md b/docs/SECURITY.md
+index ba0ba7a..1c2cb95 100644
+--- a/docs/SECURITY.md
++++ b/docs/SECURITY.md
+@@ -17,8 +17,9 @@ DriftGuard has **no authentication**. Anyone who can reach the URL can upload fi
+ | Reports and job state | In memory only | Lost on restart |
+ | Feedback (thumbs, comments, corrections) | Yes, when a user clicks | S3 `app/feedback/` |
+ | Interpretation records (numeric summary + feature names + model output) | Only if `COLLECT_TRAINING_DATA=true` | S3 `app/interpretations/` |
++| **Uploaded reference / production files (ZIP or plain files), RAW data** | Only if `UPLOADS_S3_URI` is set (Terraform `store_uploads`, on by default) | S3 `uploads/<type>/<date>/<job_id>/`, deleted after `uploads_retention_days` (90) |
+ 
+-Column or feature names can reveal business information. Collection is off by default, and should be turned on only with the data owners' agreement. Raw data is never written to S3 by the app.
++Column or feature names can reveal business information. Collection is off by default, and should be turned on only with the data owners' agreement. Uploaded files are copied to the private, encrypted ML bucket only when `UPLOADS_S3_URI` is set (`store_uploads = false` in Terraform turns it off). They are raw user data: tell users, keep the retention short, and restrict who can read `uploads/`. The copy is best effort and never changes a job's result. Nothing else (reports, extracted data) is written to S3.
+ 
+ ## Controls in place
+ 
+diff --git a/infra/terraform/ecs.tf b/infra/terraform/ecs.tf
+index d46f785..c54c172 100644
+--- a/infra/terraform/ecs.tf
++++ b/infra/terraform/ecs.tf
+@@ -44,6 +44,7 @@ resource "aws_ecs_task_definition" "backend" {
+       { name = "CORS_ORIGINS", value = local.public_url },
+       { name = "MAX_UPLOAD_MB", value = tostring(var.max_upload_mb) },
+       { name = "FEEDBACK_S3_URI", value = "s3://${aws_s3_bucket.ml.id}/app" },
++      { name = "UPLOADS_S3_URI", value = var.store_uploads ? "s3://${aws_s3_bucket.ml.id}/uploads" : "" },
+       { name = "COLLECT_TRAINING_DATA", value = tostring(var.collect_training_data) },
+       { name = "INTERPRETER_ENDPOINT_NAME", value = var.interpreter_endpoint_name },
+       { name = "ENABLE_MOCK_RESULTS", value = "false" },
+diff --git a/infra/terraform/environments/production.tfvars b/infra/terraform/environments/production.tfvars
+index 7d49653..3794c28 100644
+--- a/infra/terraform/environments/production.tfvars
++++ b/infra/terraform/environments/production.tfvars
+@@ -11,3 +11,6 @@ collect_training_data       = true # only if your users agreed; see docs/SECURIT
+ # certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
+ # alert_email              = "you@example.com"
+ # interpreter_endpoint_name = "driftguard-interpreter"
++store_uploads            = true  # keeps raw uploaded datasets in S3 for uploads_retention_days. Tell your users.
++uploads_retention_days   = 90
++auto_deploy_on_approval  = false # true once github_dispatch_token is set (pass it with -var or TF_VAR_github_dispatch_token)
+diff --git a/infra/terraform/environments/staging.tfvars b/infra/terraform/environments/staging.tfvars
+index 79b9c5a..a1c5954 100644
+--- a/infra/terraform/environments/staging.tfvars
++++ b/infra/terraform/environments/staging.tfvars
+@@ -10,3 +10,6 @@ single_nat_gateway          = true
+ collect_training_data       = false
+ # certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
+ # alert_email              = "you@example.com"
++store_uploads            = true  # keeps raw uploaded datasets in S3 for uploads_retention_days. Tell your users.
++uploads_retention_days   = 90
++auto_deploy_on_approval  = false # true once github_dispatch_token is set (pass it with -var or TF_VAR_github_dispatch_token)
+diff --git a/infra/terraform/github_oidc.tf b/infra/terraform/github_oidc.tf
+index c2d893b..65ce036 100644
+--- a/infra/terraform/github_oidc.tf
++++ b/infra/terraform/github_oidc.tf
+@@ -29,6 +29,7 @@ data "aws_iam_policy_document" "gha_trust" {
+       values = [
+         "repo:${var.github_repo}:environment:${var.environment}",
+         "repo:${var.github_repo}:environment:model-approval-${var.environment}",
++        "repo:${var.github_repo}:environment:model-deploy-${var.environment}",
+       ]
+     }
+   }
+@@ -69,7 +70,7 @@ data "aws_iam_policy_document" "gha_deploy" {
+     actions = [
+       "sagemaker:CreatePipeline", "sagemaker:UpdatePipeline", "sagemaker:DescribePipeline", "sagemaker:StartPipelineExecution",
+       "sagemaker:DescribePipelineExecution", "sagemaker:ListPipelineExecutionSteps", "sagemaker:ListModelPackages", "sagemaker:DescribeModelPackage",
+-      "sagemaker:UpdateModelPackage", "sagemaker:AddTags", "sagemaker:CreateModel", "sagemaker:CreateEndpointConfig", "sagemaker:CreateEndpoint",
++      "sagemaker:UpdateModelPackage", "sagemaker:AddTags", "sagemaker:ListTags", "sagemaker:CreateModel", "sagemaker:CreateEndpointConfig", "sagemaker:CreateEndpoint",
+       "sagemaker:UpdateEndpoint", "sagemaker:DescribeEndpoint", "sagemaker:DescribeEndpointConfig", "sagemaker:InvokeEndpoint",
+       "sagemaker:CreateModelPackageGroup", "sagemaker:DescribeModelPackageGroup",
+     ]
+diff --git a/infra/terraform/iam.tf b/infra/terraform/iam.tf
+index 3f11c09..a2d77b7 100644
+--- a/infra/terraform/iam.tf
++++ b/infra/terraform/iam.tf
+@@ -30,6 +30,14 @@ data "aws_iam_policy_document" "backend_task" {
+     actions   = ["s3:PutObject"]
+     resources = ["${aws_s3_bucket.ml.arn}/app/*"]
+   }
++  dynamic "statement" {
++    for_each = var.store_uploads ? [1] : []
++    content {
++      sid       = "StoreUploadedInputs"
++      actions   = ["s3:PutObject", "s3:AbortMultipartUpload"]
++      resources = ["${aws_s3_bucket.ml.arn}/uploads/*"]
++    }
++  }
+   dynamic "statement" {
+     for_each = var.interpreter_endpoint_name == "" ? [] : [1]
+     content {
+diff --git a/infra/terraform/s3.tf b/infra/terraform/s3.tf
+index cbd1663..21a5d4a 100644
+--- a/infra/terraform/s3.tf
++++ b/infra/terraform/s3.tf
+@@ -51,6 +51,16 @@ resource "aws_s3_bucket_lifecycle_configuration" "ml" {
+       storage_class = "STANDARD_IA"
+     }
+   }
++  rule {
++    id     = "expire-uploads"
++    status = "Enabled"
++    filter {
++      prefix = "uploads/"
++    }
++    expiration {
++      days = var.uploads_retention_days
++    }
++  }
+   rule {
+     id     = "expire-pipeline-run-scratch"
+     status = "Enabled"
+diff --git a/infra/terraform/sagemaker.tf b/infra/terraform/sagemaker.tf
+index 76c85b9..deb3227 100644
+--- a/infra/terraform/sagemaker.tf
++++ b/infra/terraform/sagemaker.tf
+@@ -29,3 +29,99 @@ resource "aws_cloudwatch_event_target" "pipeline_failed" {
+   rule = aws_cloudwatch_event_rule.pipeline_failed.name
+   arn  = aws_sns_topic.alerts.arn
+ }
++
++# Approve a model package in the registry -> GitHub Actions deploys it (canary, rollback, smoke test).
++# EventBridge sends a repository_dispatch event; .github/workflows/cd-model-auto.yml picks it up.
++locals {
++  auto_deploy = var.auto_deploy_on_approval ? 1 : 0
++}
++
++resource "aws_cloudwatch_event_connection" "github" {
++  count              = local.auto_deploy
++  name               = "${local.name}-github-dispatch"
++  authorization_type = "API_KEY"
++  auth_parameters {
++    api_key {
++      key   = "Authorization"
++      value = "Bearer ${var.github_dispatch_token}"
++    }
++    invocation_http_parameters {
++      header {
++        key   = "Accept"
++        value = "application/vnd.github+json"
++      }
++      header {
++        key   = "User-Agent"
++        value = "driftguard-eventbridge"
++      }
++      header {
++        key   = "X-GitHub-Api-Version"
++        value = "2022-11-28"
++      }
++    }
++  }
++  lifecycle {
++    precondition {
++      condition     = var.github_dispatch_token != ""
++      error_message = "auto_deploy_on_approval needs github_dispatch_token."
++    }
++  }
++}
++
++resource "aws_cloudwatch_event_api_destination" "github" {
++  count                            = local.auto_deploy
++  name                             = "${local.name}-github-dispatch"
++  connection_arn                   = aws_cloudwatch_event_connection.github[0].arn
++  invocation_endpoint              = "https://api.github.com/repos/${var.github_repo}/dispatches"
++  http_method                      = "POST"
++  invocation_rate_limit_per_second = 1
++}
++
++resource "aws_cloudwatch_event_rule" "model_approved" {
++  count = local.auto_deploy
++  name  = "${local.name}-model-approved"
++  event_pattern = jsonencode({
++    source        = ["aws.sagemaker"]
++    "detail-type" = ["SageMaker Model Package State Change"]
++    detail        = { ModelPackageGroupName = [var.model_package_group], ModelApprovalStatus = ["Approved"] }
++  })
++}
++
++data "aws_iam_policy_document" "events_assume" {
++  statement {
++    actions = ["sts:AssumeRole"]
++    principals {
++      type        = "Service"
++      identifiers = ["events.amazonaws.com"]
++    }
++  }
++}
++resource "aws_iam_role" "events_dispatch" {
++  count              = local.auto_deploy
++  name               = "${local.name}-events-dispatch"
++  assume_role_policy = data.aws_iam_policy_document.events_assume.json
++}
++resource "aws_iam_role_policy" "events_dispatch" {
++  count = local.auto_deploy
++  name  = "invoke-github-destination"
++  role  = aws_iam_role.events_dispatch[0].id
++  policy = jsonencode({
++    Version   = "2012-10-17"
++    Statement = [{ Effect = "Allow", Action = "events:InvokeApiDestination", Resource = aws_cloudwatch_event_api_destination.github[0].arn }]
++  })
++}
++
++resource "aws_cloudwatch_event_target" "model_approved" {
++  count    = local.auto_deploy
++  rule     = aws_cloudwatch_event_rule.model_approved[0].name
++  arn      = aws_cloudwatch_event_api_destination.github[0].arn
++  role_arn = aws_iam_role.events_dispatch[0].arn
++  input_transformer {
++    input_paths    = { arn = "$.detail.ModelPackageArn" }
++    input_template = "{\"event_type\":\"model-approved\",\"client_payload\":{\"package_arn\":\"<arn>\",\"environment\":\"${var.environment}\"}}"
++  }
++  retry_policy {
++    maximum_retry_attempts       = 5
++    maximum_event_age_in_seconds = 3600
++  }
++}
+diff --git a/infra/terraform/variables.tf b/infra/terraform/variables.tf
+index 36d5130..5acc5eb 100644
+--- a/infra/terraform/variables.tf
++++ b/infra/terraform/variables.tf
+@@ -108,3 +108,25 @@ variable "create_terraform_role" {
+   default     = false
+   description = "Create a broad IAM role that the infra workflow can assume (needs approval in the infra-<env> GitHub environment). Leave false to run Terraform from a laptop."
+ }
++
++variable "store_uploads" {
++  type        = bool
++  default     = true
++  description = "Keep a copy of every uploaded reference/production ZIP or file set in the ML bucket under uploads/. These are RAW user datasets: tell your users (docs/SECURITY.md)."
++}
++variable "uploads_retention_days" {
++  type        = number
++  default     = 90
++  description = "Delete stored uploads after this many days."
++}
++variable "auto_deploy_on_approval" {
++  type        = bool
++  default     = false
++  description = "When a model package of the interpreter group is set to Approved in the SageMaker Model Registry, start the rollout automatically (needs github_dispatch_token)."
++}
++variable "github_dispatch_token" {
++  type        = string
++  default     = ""
++  sensitive   = true
++  description = "GitHub fine-grained token with 'Contents: write' on var.github_repo. Only used to send the repository_dispatch event that starts cd-model-auto.yml."
++}
+diff --git a/mlops/driftguard_mlops/cli.py b/mlops/driftguard_mlops/cli.py
+index 1bf39b0..e8f7fe2 100644
+--- a/mlops/driftguard_mlops/cli.py
++++ b/mlops/driftguard_mlops/cli.py
+@@ -5,6 +5,7 @@
+   python -m driftguard_mlops.cli train         [--train F --validation F --model-dir M] [--dry-run]
+   python -m driftguard_mlops.cli eval-model    --test F --model-dir M --out-dir O
+   python -m driftguard_mlops.cli register      --evaluation E --model-uri U --registry sagemaker
++  python -m driftguard_mlops.cli register-adapter --adapter adapter.zip --s3-prefix s3://B/ct/adapters --inference-image IMG
+   python -m driftguard_mlops.cli monitor ...   |  local-pipeline ...
+ """
+ import argparse
+@@ -40,6 +41,8 @@ def main(argv=None) -> int:
+     p = sub.add_parser("register"); p.add_argument("--evaluation", required=True); p.add_argument("--model-uri", required=True)
+     p.add_argument("--registry", default="local"); p.add_argument("--registry-root", default="registry"); p.add_argument("--inference-image", default="")
+     p.add_argument("--metrics-s3-uri", default=""); p.add_argument("--git-sha", default=os.getenv("GIT_SHA", "")); p.add_argument("--region")
++    p = sub.add_parser("register-adapter"); p.add_argument("--adapter", required=True, help="adapter.zip / folder / s3:// URI of the zip"); p.add_argument("--s3-prefix", required=True)
++    p.add_argument("--inference-image", default=os.getenv("SERVING_IMAGE_URI", "")); p.add_argument("--metrics-json"); p.add_argument("--git-sha", default=os.getenv("GIT_SHA", "")); p.add_argument("--region")
+     sub.add_parser("monitor", add_help=False); sub.add_parser("local-pipeline", add_help=False); sub.add_parser("build-dataset", add_help=False)
+ 
+     if argv and argv[0] in ("monitor", "local-pipeline", "build-dataset"):
+@@ -89,6 +92,19 @@ def main(argv=None) -> int:
+         pid = step_register(reg, a.model_uri, a.evaluation, cfg["training"], {"git_sha": a.git_sha}, **kw)
+         print(json.dumps({"registered": pid}))
+         return 0 if pid else 3
++    if a.cmd == "register-adapter":
++        import boto3
++        from .register_adapter import AdapterError, register_adapter
++        from .registry import SageMakerRegistry
++        region = a.region or os.getenv("AWS_REGION")
++        metrics = json.loads(open(a.metrics_json, encoding="utf-8").read()) if a.metrics_json else {}
++        try:
++            res = register_adapter(a.adapter, a.s3_prefix, a.inference_image, SageMakerRegistry(cfg["model_package_group"], region), boto3.client("s3", region_name=region), metrics, a.git_sha)
++        except AdapterError as e:
++            print(f"REGISTER FAILED: {e}", file=sys.stderr)
++            return 3
++        print(json.dumps(res, indent=2))
++        return 0
+     return 1
+ 
+ 
+diff --git a/mlops/driftguard_mlops/deploy.py b/mlops/driftguard_mlops/deploy.py
+index 00bcfb6..e25659c 100644
+--- a/mlops/driftguard_mlops/deploy.py
++++ b/mlops/driftguard_mlops/deploy.py
+@@ -55,12 +55,24 @@ def smoke_test(runtime, endpoint: str, golden_path: str = GOLDEN) -> Dict[str, A
+     return run_golden(golden, preds)
+ 
+ 
++def already_deployed(sm, package_arn: str, endpoint: str) -> bool:
++    """True if this package was already rolled out to this endpoint (events can arrive twice, and the manual path also fires one)."""
++    try:
++        tags = {t["Key"]: t["Value"] for t in sm.list_tags(ResourceArn=package_arn).get("Tags", [])}
++    except Exception:
++        return False
++    return tags.get("deployed_to") == endpoint
++
++
+ def deploy(package_arn: str, endpoint: str, role_arn: str, cfg: Dict[str, Any], alarms: List[str], sm, runtime, golden_path: str = GOLDEN,
+            env: Optional[Dict[str, str]] = None, poll_s: int = 30) -> Dict[str, Any]:
+     d = cfg["deploy"]
+     pkg = sm.describe_model_package(ModelPackageName=package_arn)
+     if pkg.get("ModelApprovalStatus") != "Approved":
+         raise DeployError(f"Model package is {pkg.get('ModelApprovalStatus')}, not Approved")
++    group = pkg.get("ModelPackageGroupName")
++    if group and cfg.get("model_package_group") and group != cfg["model_package_group"]:
++        raise DeployError(f"Model package belongs to group '{group}', expected '{cfg['model_package_group']}'")
+     c = pkg["InferenceSpecification"]["Containers"][0]
+     stamp = time.strftime("%Y%m%d%H%M%S")
+     model_name = config_name = f"{endpoint}-{stamp}"
+@@ -100,10 +112,14 @@ def main(argv=None) -> int:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--package-arn", required=True); ap.add_argument("--endpoint", required=True); ap.add_argument("--role-arn", required=True)
+     ap.add_argument("--region", default=None); ap.add_argument("--alarms", default=""); ap.add_argument("--approve", action="store_true", help="mark the package Approved first")
++    ap.add_argument("--skip-if-deployed", action="store_true", help="exit 0 without doing anything if this package is already on the endpoint")
+     ap.add_argument("--config"); ap.add_argument("--base-model-env", default="")
+     a = ap.parse_args(argv)
+     sm = boto3.client("sagemaker", region_name=a.region)
+     rt = boto3.client("sagemaker-runtime", region_name=a.region)
++    if a.skip_if_deployed and already_deployed(sm, a.package_arn, a.endpoint):
++        print(f"{a.package_arn} is already deployed to {a.endpoint}; nothing to do")
++        return 0
+     if a.approve:
+         sm.update_model_package(ModelPackageArn=a.package_arn, ModelApprovalStatus="Approved", ApprovalDescription="approved via deploy workflow")
+     try:
+diff --git a/mlops/driftguard_mlops/predict.py b/mlops/driftguard_mlops/predict.py
+index 5876564..4115018 100644
+--- a/mlops/driftguard_mlops/predict.py
++++ b/mlops/driftguard_mlops/predict.py
+@@ -6,7 +6,7 @@ from pathlib import Path
+ from typing import Any, Dict, List
+ 
+ from . import baseline
+-from .prompting import build_messages, extract_json
++from .prompting import extract_json
+ 
+ 
+ def predict_baseline(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+@@ -32,26 +32,14 @@ def unpack_model(model_path: str) -> str:
+ 
+ 
+ def load_hf(model_dir: str):
+-    import torch
+-    from peft import PeftModel
+-    from transformers import AutoModelForCausalLM, AutoTokenizer
+-    mc = json.loads((Path(model_dir) / "model_config.json").read_text())
+-    base = mc["base_model_id"]
+-    tok = AutoTokenizer.from_pretrained(model_dir if (Path(model_dir) / "tokenizer_config.json").exists() else base)
+-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+-    model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=dtype, device_map="auto" if torch.cuda.is_available() else None)
+-    model = PeftModel.from_pretrained(model, model_dir)
+-    model.eval()
+-    return model, tok
++    """(model, tokenizer) with the same prompt settings as training. See runtime.py."""
++    from .runtime import load
++    return load(model_dir)
+ 
+ 
+-def generate_one(model, tok, inp: Dict[str, Any], max_new_tokens: int = 900) -> str:
+-    import torch
+-    text = tok.apply_chat_template(build_messages(inp), tokenize=False, add_generation_prompt=True)
+-    ids = tok(text, return_tensors="pt", add_special_tokens=False).to(model.device)
+-    with torch.no_grad():
+-        out = model.generate(**ids, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tok.pad_token_id or tok.eos_token_id)
+-    return tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
++def generate_one(model, tok, inp: Dict[str, Any], max_new_tokens: int = None) -> str:
++    from .runtime import generate
++    return generate(model, tok, inp, max_new_tokens)
+ 
+ 
+ def predict_hf(records: List[Dict[str, Any]], model_dir: str) -> List[Dict[str, Any]]:
+diff --git a/mlops/driftguard_mlops/register_adapter.py b/mlops/driftguard_mlops/register_adapter.py
+new file mode 100644
+index 0000000..d6547f8
+--- /dev/null
++++ b/mlops/driftguard_mlops/register_adapter.py
+@@ -0,0 +1,96 @@
++"""Put an adapter trained outside the SageMaker pipeline (the Kaggle notebook) into the model registry.
++
++    python -m driftguard_mlops.cli register-adapter --adapter adapter.zip \\
++        --s3-prefix s3://<ml-bucket>/ct/adapters --inference-image <ecr>/driftguard/serving:<tag>
++
++The package is created as PendingManualApproval. Approving it (SageMaker Studio, console or
++`aws sagemaker update-model-package --model-approval-status Approved`) starts the automatic rollout (docs/MLOPS.md).
++"""
++import hashlib
++import json
++import tarfile
++import tempfile
++import zipfile
++from pathlib import Path
++from typing import Any, Dict, Optional
++
++REQUIRED = ("adapter_config.json", "adapter_model.safetensors", "tokenizer_config.json", "driftguard_contract.json")
++CONTRACT_KEYS = ("base_model", "system_prompt", "eos_ids")
++
++
++class AdapterError(ValueError):
++    pass
++
++
++def _sha256(path: Path) -> str:
++    h = hashlib.sha256()
++    with open(path, "rb") as f:
++        for chunk in iter(lambda: f.read(1 << 20), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def _unpack(adapter: str, work: Path, s3) -> Path:
++    src = adapter
++    if adapter.startswith("s3://"):
++        bucket, _, key = adapter[5:].partition("/")
++        src = str(work / Path(key).name)
++        s3.download_file(bucket, key, src)
++    p = Path(src)
++    if p.is_dir():
++        return p
++    if p.suffix != ".zip":
++        raise AdapterError("--adapter must be a folder or the adapter.zip written by the notebook")
++    out = work / "adapter"
++    with zipfile.ZipFile(p) as z:
++        for n in z.namelist():
++            if n.startswith("/") or ".." in Path(n).parts:
++                raise AdapterError(f"unsafe path in zip: {n}")
++        z.extractall(out)
++    kids = [k for k in out.iterdir()]
++    return kids[0] if len(kids) == 1 and kids[0].is_dir() else out      # tolerate one wrapping folder
++
++
++def check_adapter(folder: Path) -> Dict[str, Any]:
++    missing = [f for f in REQUIRED if not (folder / f).is_file()]
++    if missing:
++        raise AdapterError(f"adapter folder is missing {missing}. Use the whole adapter.zip from the training notebook output.")
++    contract = json.loads((folder / "driftguard_contract.json").read_text(encoding="utf-8"))
++    bad = [k for k in CONTRACT_KEYS if not contract.get(k)]
++    if bad:
++        raise AdapterError(f"driftguard_contract.json lacks {bad}")
++    return contract
++
++
++def make_model_tar(folder: Path, out: Path) -> Path:
++    """SageMaker unpacks model.tar.gz into /opt/ml/model, so the files must sit at the archive root."""
++    with tarfile.open(out, "w:gz") as t:
++        for f in sorted(folder.iterdir()):
++            if f.is_file():
++                t.add(f, arcname=f.name)
++    return out
++
++
++def register_adapter(adapter: str, s3_prefix: str, inference_image: str, registry, s3, metrics: Optional[Dict[str, Any]] = None,
++                     git_sha: str = "") -> Dict[str, str]:
++    if not s3_prefix.startswith("s3://"):
++        raise AdapterError("--s3-prefix must look like s3://bucket/prefix")
++    if not inference_image:
++        raise AdapterError("--inference-image is required (the serving image in ECR)")
++    with tempfile.TemporaryDirectory() as tmp:
++        work = Path(tmp)
++        folder = _unpack(adapter, work, s3)
++        contract = check_adapter(folder)
++        weights_sha = _sha256(folder / "adapter_model.safetensors")[:16]
++        tar = make_model_tar(folder, work / "model.tar.gz")
++        bucket, _, prefix = s3_prefix[5:].partition("/")
++        key = f"{prefix.strip('/')}/{weights_sha}/model.tar.gz".lstrip("/")
++        s3.upload_file(str(tar), bucket, key, ExtraArgs={"ServerSideEncryption": "AES256"})
++    uri = f"s3://{bucket}/{key}"
++    registry.ensure_group()
++    arn = registry.register(uri, metrics or {}, {"passed": None, "note": "trained in the notebook; approval in the registry is the gate"},
++                            {"base_model_id": contract["base_model"]},
++                            {"source": "notebook", "git_sha": git_sha, "adapter_sha256_16": weights_sha, "dataset_sha256_16": str(contract.get("dataset_sha256", ""))[:16],
++                             "modalities": ",".join(contract.get("modalities") or [])},
++                            inference_image=inference_image)
++    return {"package_arn": arn, "model_data": uri}
+diff --git a/mlops/driftguard_mlops/runtime.py b/mlops/driftguard_mlops/runtime.py
+new file mode 100644
+index 0000000..23bd0a3
+--- /dev/null
++++ b/mlops/driftguard_mlops/runtime.py
+@@ -0,0 +1,92 @@
++"""Load the interpreter (base model + LoRA adapter) and generate one answer exactly the way it was trained.
++
++Used by batch evaluation (predict.py) and by the SageMaker serving container, so both see the same prompt.
++If the model folder holds `driftguard_contract.json` (written by the Kaggle training notebook) the system prompt, the
++chat-template flags (Qwen3.5: enable_thinking=False), the stop tokens and the trained modalities come from it.
++Folders written by mlops/train.py only have `model_config.json`; those use the repo prompt and default settings.
++"""
++import json
++from pathlib import Path
++from typing import Any, Dict, List, Optional
++
++from .prompting import SYSTEM_PROMPT, compact
++
++CONTRACT_FILE = "driftguard_contract.json"
++MODEL_CONFIG_FILE = "model_config.json"
++MIN_NEW_TOKENS = 1200       # answers in the dataset reach ~3,000 characters; a 640-token cap cuts them off
++
++
++class UnsupportedModality(ValueError):
++    pass
++
++
++def default_meta() -> Dict[str, Any]:
++    return {"base_model": None, "revision": None, "system_prompt": SYSTEM_PROMPT, "template_kwargs": {}, "eos_ids": [],
++            "modalities": None, "max_new_tokens": MIN_NEW_TOKENS, "source": "default"}
++
++
++def read_meta(model_dir: str) -> Dict[str, Any]:
++    d = Path(model_dir)
++    if (d / CONTRACT_FILE).is_file():
++        c = json.loads((d / CONTRACT_FILE).read_text(encoding="utf-8"))
++        mods = [m for m in c.get("modalities") or [] if m and m != "unknown"]
++        return {"base_model": c["base_model"], "revision": c.get("base_model_revision"), "system_prompt": c.get("system_prompt") or SYSTEM_PROMPT,
++                "template_kwargs": c.get("chat_template_kwargs", {"enable_thinking": False}), "eos_ids": list(c.get("eos_ids") or []),
++                "modalities": mods or None, "max_new_tokens": max(int(c.get("max_new_tokens") or 0), MIN_NEW_TOKENS), "source": CONTRACT_FILE}
++    if (d / MODEL_CONFIG_FILE).is_file():
++        c = json.loads((d / MODEL_CONFIG_FILE).read_text(encoding="utf-8"))
++        return {**default_meta(), "base_model": c["base_model_id"], "source": MODEL_CONFIG_FILE}
++    raise FileNotFoundError(f"No {CONTRACT_FILE} or {MODEL_CONFIG_FILE} in {model_dir}")
++
++
++def check_modality(meta: Dict[str, Any], dataset_type: Optional[str]) -> None:
++    """Refuse data types the model never saw in training, instead of returning a made-up interpretation."""
++    mods = meta.get("modalities")
++    if mods and dataset_type and dataset_type not in mods:
++        raise UnsupportedModality(f"This model was trained on {', '.join(mods)} only, not '{dataset_type}'. No interpretation is given.")
++
++
++def load(model_dir: str):
++    """Returns (model, tokenizer). The metadata is kept on the tokenizer as `dg_meta`."""
++    import torch
++    from transformers import AutoModelForCausalLM, AutoTokenizer
++    from peft import PeftModel
++    meta = read_meta(model_dir)
++    cuda = torch.cuda.is_available()
++    dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if cuda else torch.float32
++    tok = AutoTokenizer.from_pretrained(model_dir if (Path(model_dir) / "tokenizer_config.json").exists() else meta["base_model"])
++    if tok.pad_token_id is None:
++        tok.pad_token = tok.eos_token
++
++    def _from(cls):
++        kw = dict(revision=meta["revision"], device_map="auto" if cuda else None)
++        try:
++            return cls.from_pretrained(meta["base_model"], dtype=dtype, **kw)          # transformers >= 5
++        except TypeError:
++            return cls.from_pretrained(meta["base_model"], torch_dtype=dtype, **kw)    # transformers 4.x
++
++    try:
++        model = _from(AutoModelForCausalLM)
++    except Exception:                       # Qwen3.5 is a multimodal checkpoint; the training notebook has the same fallback
++        from transformers import AutoModelForImageTextToText
++        model = _from(AutoModelForImageTextToText)
++    model = PeftModel.from_pretrained(model, str(model_dir)).merge_and_unload().eval()
++    meta["eos_ids"] = sorted({int(i) for i in meta["eos_ids"]} | ({int(tok.eos_token_id)} if tok.eos_token_id is not None else set()))
++    tok.dg_meta = meta
++    return model, tok
++
++
++def build_prompt(tok, inp: Dict[str, Any]) -> str:
++    meta = getattr(tok, "dg_meta", None) or default_meta()
++    msgs = [{"role": "system", "content": meta["system_prompt"]}, {"role": "user", "content": compact(inp)}]
++    return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **meta["template_kwargs"])
++
++
++def generate(model, tok, inp: Dict[str, Any], max_new_tokens: Optional[int] = None) -> str:
++    import torch
++    meta = getattr(tok, "dg_meta", None) or default_meta()
++    enc = tok(build_prompt(tok, inp), return_tensors="pt", add_special_tokens=False).to(model.device)
++    with torch.no_grad():
++        out = model.generate(**enc, max_new_tokens=max_new_tokens or meta["max_new_tokens"], do_sample=False,
++                             eos_token_id=meta["eos_ids"] or None, pad_token_id=tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
++    return tok.decode(out[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
+diff --git a/mlops/notebooks/driftguard_qwen35_finetune_kaggle.ipynb b/mlops/notebooks/driftguard_qwen35_finetune_kaggle.ipynb
+new file mode 100644
+index 0000000..0fe9927
+--- /dev/null
++++ b/mlops/notebooks/driftguard_qwen35_finetune_kaggle.ipynb
+@@ -0,0 +1,907 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "id": "415601bb",
++   "metadata": {},
++   "source": [
++    "# DriftGuard interpreter: fine-tune Qwen3.5-0.8B (LoRA) on Kaggle, versioned in MLflow\n",
++    "\n",
++    "Trains the language model that explains drift-detection results in the\n",
++    "[DriftGuard](https://github.com/ShaheryarKhanZai/DriftGuard) app. Input: the compact drift summaries produced by\n",
++    "your dataset-generation notebooks (vision, text, tabular, audio, time-series). Output: whatever JSON the\n",
++    "assistant turn contains, so the output schema can change later without touching this notebook.\n",
++    "\n",
++    "**Before you run (Kaggle):**\n",
++    "1. *Settings -> Accelerator*: GPU (T4 x2 or P100). Only one GPU is used. *Internet*: on.\n",
++    "2. *Add Data*: every dataset that holds `llm_train*.jsonl` / `llm_val*.jsonl` or the DriftGuard_LLM_dataset `all_modalities_train.jsonl` / `all_modalities_val.jsonl`. They are found recursively under `/kaggle/input` and merged.\n",
++    "3. *Add-ons -> Secrets* (attach them to the notebook): `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD`. Optional: `HF_TOKEN`. Without MLflow secrets the run is logged locally to `/kaggle/working/mlruns` instead.\n",
++    "4. Run once with `SMOKE_TEST = True` (a few minutes) to prove the pipeline, then set it to `False` and *Save Version -> Save & Run All* for the real run.\n",
++    "\n",
++    "**Why LoRA and not QLoRA:** at 0.8B parameters the 16-bit model is ~1.6 GB, so 4-bit quantisation saves nothing you need,\n",
++    "costs speed, and Unsloth's Qwen3.5 notes discourage 4-bit for this model family. `METHOD = \"qlora\"` is still available.\n",
++    "On T4/P100 (no bf16) the base weights are kept in fp32 and the forward pass runs in fp16 autocast, which avoids fp16 overflow in the weights."
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "d26faa02",
++   "metadata": {},
++   "source": [
++    "## 1. Configuration"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "11a9dd05",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "import time, os\n",
++    "T0 = time.time()\n",
++    "\n",
++    "# ---- run mode ---------------------------------------------------------------------------------\n",
++    "SMOKE_TEST = False            # True: ~64 examples, a handful of steps, tiny eval. Use it first.\n",
++    "INSTALL_DEPS = True\n",
++    "\n",
++    "# ---- model ------------------------------------------------------------------------------------\n",
++    "BASE_MODEL = \"Qwen/Qwen3.5-0.8B\"    # post-trained model. \"Qwen/Qwen3.5-0.8B-Base\" also works.\n",
++    "BASE_MODEL_REVISION = None          # pin a commit hash for exact reruns (the resolved hash is logged either way)\n",
++    "METHOD = \"lora\"                     # \"lora\" (recommended) | \"qlora\"\n",
++    "LORA_R, LORA_ALPHA, LORA_DROPOUT = 32, 64, 0.05\n",
++    "\n",
++    "# ---- data -------------------------------------------------------------------------------------\n",
++    "DATA_ROOTS = [\"/kaggle/input\"]      # searched recursively for the file patterns below\n",
++    "TRAIN_GLOBS = [\"llm_train*.jsonl\", \"all_modalities_train*.jsonl\"]   # the DriftGuard_LLM_dataset ships chat/all_modalities_train.jsonl\n",
++    "VAL_GLOBS = [\"llm_val*.jsonl\", \"all_modalities_val*.jsonl\"]\n",
++    "MIN_EXAMPLES_TARGET = 10_000        # warns if the merged, de-duplicated train set is smaller\n",
++    "MAX_SEQ_LEN = 4096                  # examples longer than this are DROPPED (never truncated: a cut-off JSON answer teaches broken output).\n",
++    "                                    # The dataset needs ~3,000 tokens at most; 2048 silently dropped more than half of it.\n",
++    "MAX_DROP_FRACTION = 0.02            # stop with an error if more than this share of examples is dropped for length\n",
++    "VAL_FRACTION_IF_MISSING = 0.05      # used only when no llm_val*.jsonl is found\n",
++    "REQUIRE_JSON_OUTPUT = True          # drop rows whose assistant turn is not valid JSON\n",
++    "NORMALIZE_JSON = True               # re-serialise answers compactly so formatting is identical across datasets\n",
++    "MAX_TRAIN_EXAMPLES = None           # e.g. 12000 to cap\n",
++    "\n",
++    "# ---- training ---------------------------------------------------------------------------------\n",
++    "EPOCHS = 2\n",
++    "LEARNING_RATE = 2e-4\n",
++    "PER_DEVICE_BATCH = 2                # 4096-token examples: lower to 1 on out-of-memory\n",
++    "GRAD_ACCUM = 8                      # effective batch = PER_DEVICE_BATCH * GRAD_ACCUM\n",
++    "WEIGHT_DECAY = 0.0\n",
++    "WARMUP_FRACTION = 0.03\n",
++    "EVAL_EVERY_STEPS = 200\n",
++    "SAVE_EVERY_STEPS = 200\n",
++    "SELECTIVE_LOSS = True               # compute the LM head only on answer tokens: avoids a huge logits tensor (248k vocab). Falls back automatically.\n",
++    "TIME_BUDGET_HOURS = 10.5            # stop gracefully before Kaggle's 12 h session limit\n",
++    "SEED = 42\n",
++    "\n",
++    "# ---- evaluation -------------------------------------------------------------------------------\n",
++    "N_EVAL_GEN = 240                    # held-out examples to generate for after training\n",
++    "MAX_NEW_TOKENS = 1200               # answers reach ~3,000 characters (~1,000 tokens); 640 cut them off\n",
++    "EVAL_GEN_BATCH = 8\n",
++    "\n",
++    "# ---- MLflow -----------------------------------------------------------------------------------\n",
++    "EXPERIMENT_NAME = \"driftguard-interpreter\"\n",
++    "REGISTERED_MODEL_NAME = \"driftguard-interpreter\"\n",
++    "LOG_MERGED_MODEL = False            # also upload merged fp16 weights (~1.6 GB). The adapter (~150 MB) is always logged.\n",
++    "\n",
++    "# ---- paths ------------------------------------------------------------------------------------\n",
++    "ON_KAGGLE = os.path.exists(\"/kaggle/working\")\n",
++    "WORK_DIR = \"/kaggle/working\" if ON_KAGGLE else os.path.abspath(\"./work\")\n",
++    "OUTPUT_DIR = f\"{WORK_DIR}/checkpoints\"\n",
++    "ADAPTER_DIR = f\"{WORK_DIR}/adapter\"\n",
++    "os.makedirs(WORK_DIR, exist_ok=True)\n",
++    "\n",
++    "if SMOKE_TEST:\n",
++    "    EPOCHS, EVAL_EVERY_STEPS, SAVE_EVERY_STEPS, N_EVAL_GEN = 1, 4, 4, 16\n",
++    "    EXPERIMENT_NAME += \"-smoke\""
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "a2ed7547",
++   "metadata": {},
++   "source": [
++    "## 2. Environment"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "a7e0039d",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "import sys, subprocess\n",
++    "os.environ.setdefault(\"CUDA_VISIBLE_DEVICES\", \"0\")   # one GPU only: avoids DataParallel quirks with PEFT\n",
++    "os.environ[\"TOKENIZERS_PARALLELISM\"] = \"false\"\n",
++    "\n",
++    "def _pip(*pkgs):\n",
++    "    subprocess.check_call([sys.executable, \"-m\", \"pip\", \"install\", \"-q\", *pkgs])\n",
++    "\n",
++    "if INSTALL_DEPS:\n",
++    "    # Qwen3.5 needs transformers v5. If this cell upgrades transformers, use \"Restart & run all\" when re-running.\n",
++    "    _pip(\"transformers>=5.0\", \"peft>=0.17\", \"accelerate>=1.0\", \"mlflow>=2.16\")\n",
++    "    if METHOD == \"qlora\":\n",
++    "        _pip(\"bitsandbytes>=0.46\")\n",
++    "\n",
++    "import json, re, math, random, hashlib, collections, traceback, shutil, zipfile, platform\n",
++    "from pathlib import Path\n",
++    "import torch, transformers, peft, mlflow\n",
++    "print(\"python\", platform.python_version(), \"| torch\", torch.__version__, \"| transformers\", transformers.__version__,\n",
++    "      \"| peft\", peft.__version__, \"| mlflow\", mlflow.__version__)\n",
++    "assert int(transformers.__version__.split(\".\")[0]) >= 5, \"Qwen3.5 needs transformers>=5 - restart the kernel after the install cell.\"\n",
++    "\n",
++    "CUDA = torch.cuda.is_available()\n",
++    "if CUDA:\n",
++    "    cap = torch.cuda.get_device_capability(0)\n",
++    "    BF16 = cap[0] >= 8                      # T4 (7.5) and P100 (6.0) have no native bf16\n",
++    "    print(\"GPU:\", torch.cuda.get_device_name(0), f\"| capability {cap} | {torch.cuda.get_device_properties(0).total_memory/2**30:.1f} GiB | bf16 native: {BF16}\")\n",
++    "else:\n",
++    "    BF16 = False\n",
++    "    print(\"WARNING: no GPU found. Only use this for a smoke test.\")\n",
++    "DEVICE = \"cuda\" if CUDA else \"cpu\""
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "93bcc6a9",
++   "metadata": {},
++   "source": [
++    "## 3. MLflow tracking"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "b084bebb",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "def _secret(name):\n",
++    "    try:\n",
++    "        from kaggle_secrets import UserSecretsClient\n",
++    "        return UserSecretsClient().get_secret(name)\n",
++    "    except Exception:\n",
++    "        return os.environ.get(name)\n",
++    "\n",
++    "for _n in [\"MLFLOW_TRACKING_URI\", \"MLFLOW_TRACKING_USERNAME\", \"MLFLOW_TRACKING_PASSWORD\", \"HF_TOKEN\"]:\n",
++    "    _v = _secret(_n)\n",
++    "    if _v:\n",
++    "        os.environ[_n] = _v\n",
++    "\n",
++    "def _init_mlflow():\n",
++    "    uri = os.environ.get(\"MLFLOW_TRACKING_URI\")\n",
++    "    if uri:\n",
++    "        try:\n",
++    "            mlflow.set_tracking_uri(uri)\n",
++    "            mlflow.search_experiments(max_results=1)           # checks reachability and credentials\n",
++    "            mlflow.set_experiment(EXPERIMENT_NAME)\n",
++    "            print(\"MLflow: remote tracking server ->\", re.sub(r\"//[^@/]*@\", \"//\", uri))\n",
++    "            return True\n",
++    "        except Exception as e:\n",
++    "            print(f\"MLflow: could not use {re.sub(r'//[^@/]*@', '//', uri)} ({type(e).__name__}: {str(e)[:200]})\")\n",
++    "    local = f\"sqlite:///{WORK_DIR}/mlflow.db\"                     # MLflow 3 disables the plain file store by default\n",
++    "    mlflow.set_tracking_uri(local)\n",
++    "    if mlflow.get_experiment_by_name(EXPERIMENT_NAME) is None:\n",
++    "        mlflow.create_experiment(EXPERIMENT_NAME, artifact_location=f\"{WORK_DIR}/mlartifacts\")\n",
++    "    mlflow.set_experiment(EXPERIMENT_NAME)\n",
++    "    print(\"MLflow: LOCAL store\", local, f\"+ {WORK_DIR}/mlartifacts - set the MLFLOW_* secrets to log to your server. Both are kept in the notebook output.\")\n",
++    "    return False\n",
++    "\n",
++    "MLFLOW_REMOTE = _init_mlflow()\n",
++    "os.environ[\"MLFLOW_FLATTEN_PARAMS\"] = \"true\""
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "263d972d",
++   "metadata": {},
++   "source": [
++    "## 4. Load, validate and merge the datasets\n",
++    "\n",
++    "Accepted row formats: `{\"messages\": [system, user, assistant]}` (what your notebooks produce) or\n",
++    "`{\"prompt\"|\"input\": ..., \"answer\"|\"output\"|\"completion\"|\"response\": ...}`. Rows without an output are counted and skipped,\n",
++    "so input-only files can be added now and filled in later."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "35ca5ad7",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from glob import glob\n",
++    "\n",
++    "SYSTEM_FALLBACK = (\"You are a data-drift analyst. You receive a compact summary of a drift-detection run comparing a REFERENCE \"\n",
++    "                   \"dataset with a PRODUCTION dataset. Reply with one JSON object.\")\n",
++    "\n",
++    "def _as_text(x):\n",
++    "    if x is None: return None\n",
++    "    if isinstance(x, (dict, list)): return json.dumps(x, ensure_ascii=False, separators=(\",\", \":\"))\n",
++    "    return str(x)\n",
++    "\n",
++    "def parse_row(row):\n",
++    "    if isinstance(row.get(\"messages\"), list):\n",
++    "        sys_, usr, asst = None, None, None\n",
++    "        for m in row[\"messages\"]:\n",
++    "            r, c = m.get(\"role\"), _as_text(m.get(\"content\"))\n",
++    "            if r == \"system\": sys_ = c\n",
++    "            elif r == \"user\": usr = c\n",
++    "            elif r == \"assistant\": asst = c\n",
++    "    else:\n",
++    "        sys_ = _as_text(row.get(\"system\"))\n",
++    "        usr = _as_text(row.get(\"prompt\") or row.get(\"input\") or row.get(\"user\"))\n",
++    "        asst = next((_as_text(row[k]) for k in (\"answer\", \"output\", \"completion\", \"response\", \"target\") if row.get(k) not in (None, \"\")), None)\n",
++    "    return (sys_ or SYSTEM_FALLBACK), usr, asst\n",
++    "\n",
++    "def find_files(pattern):\n",
++    "    out = []\n",
++    "    for root in DATA_ROOTS:\n",
++    "        out += glob(f\"{root}/**/{pattern}\", recursive=True)\n",
++    "    return sorted(set(out))\n",
++    "\n",
++    "skipped = collections.Counter()\n",
++    "dataset_cards = {}\n",
++    "\n",
++    "def load_files(files):\n",
++    "    rows = []\n",
++    "    for f in files:\n",
++    "        card = {}\n",
++    "        cp = Path(f).with_name(\"dataset_card.json\")\n",
++    "        if cp.exists():\n",
++    "            try: card = json.loads(cp.read_text()); dataset_cards[str(cp)] = card\n",
++    "            except Exception: pass\n",
++    "        with open(f, encoding=\"utf-8\") as fh:\n",
++    "            for line in fh:\n",
++    "                line = line.strip()\n",
++    "                if not line: continue\n",
++    "                try: row = json.loads(line)\n",
++    "                except Exception: skipped[\"unparseable_line\"] += 1; continue\n",
++    "                system, user, asst = parse_row(row)\n",
++    "                if not user: skipped[\"missing_input\"] += 1; continue\n",
++    "                if asst is None or not asst.strip(): skipped[\"missing_output\"] += 1; continue\n",
++    "                obj = None\n",
++    "                try: obj = json.loads(asst)\n",
++    "                except Exception:\n",
++    "                    if REQUIRE_JSON_OUTPUT: skipped[\"output_not_json\"] += 1; continue\n",
++    "                if obj is not None and NORMALIZE_JSON:\n",
++    "                    asst = json.dumps(obj, ensure_ascii=False, separators=(\",\", \":\"))\n",
++    "                modality = None\n",
++    "                try:                                     # DriftGuard inputs are JSON with a \"dataset_type\" key\n",
++    "                    _u = json.loads(user)\n",
++    "                    modality = _u.get(\"dataset_type\") if isinstance(_u, dict) else None\n",
++    "                except Exception: pass\n",
++    "                if not modality:\n",
++    "                    m = re.search(r\"modality=([A-Za-z_]+)\", user)\n",
++    "                    modality = m.group(1) if m else card.get(\"modality\", \"unknown\")\n",
++    "                rows.append(dict(system=system, user=user, assistant=asst, obj=obj, modality=modality, src=f))\n",
++    "    return rows\n",
++    "\n",
++    "train_files = sorted({f for g in TRAIN_GLOBS for f in find_files(g)})\n",
++    "val_files = sorted({f for g in VAL_GLOBS for f in find_files(g)})\n",
++    "print(\"train files:\", *train_files, sep=\"\\n  \"); print(\"val files:\", *val_files, sep=\"\\n  \")\n",
++    "assert train_files, f\"No file matching {TRAIN_GLOBS} found under {DATA_ROOTS}. Add your dataset(s) via 'Add Data'.\"\n",
++    "\n",
++    "train_rows, val_rows = load_files(train_files), load_files(val_files)\n",
++    "\n",
++    "def dedupe(rows, seen=None):\n",
++    "    seen = set() if seen is None else seen\n",
++    "    out = []\n",
++    "    for r in rows:\n",
++    "        k = hashlib.sha1(r[\"user\"].encode()).hexdigest()\n",
++    "        if k in seen: skipped[\"duplicate_input\"] += 1; continue\n",
++    "        seen.add(k); out.append(r)\n",
++    "    return out, seen\n",
++    "\n",
++    "rng = random.Random(SEED)\n",
++    "rng.shuffle(train_rows)\n",
++    "train_rows, seen = dedupe(train_rows)\n",
++    "val_rows = [r for r in val_rows if hashlib.sha1(r[\"user\"].encode()).hexdigest() not in seen]   # no train/val leakage\n",
++    "val_rows, _ = dedupe(val_rows)\n",
++    "\n",
++    "if not val_rows:                                    # stratified split by modality\n",
++    "    by_mod = collections.defaultdict(list)\n",
++    "    for r in train_rows: by_mod[r[\"modality\"]].append(r)\n",
++    "    train_rows, val_rows = [], []\n",
++    "    for mod, rs in by_mod.items():\n",
++    "        k = max(1, int(len(rs) * VAL_FRACTION_IF_MISSING)) if len(rs) > 1 else 0\n",
++    "        val_rows += rs[:k]; train_rows += rs[k:]\n",
++    "    rng.shuffle(train_rows)\n",
++    "    print(f\"No val files: split {len(val_rows)} validation rows off the train data.\")\n",
++    "\n",
++    "if MAX_TRAIN_EXAMPLES: train_rows = train_rows[:MAX_TRAIN_EXAMPLES]\n",
++    "if SMOKE_TEST: train_rows, val_rows = train_rows[:64], val_rows[:16]\n",
++    "\n",
++    "assert train_rows, f\"No usable training rows. Skipped: {dict(skipped)}\"\n",
++    "print(f\"\\nusable train={len(train_rows)}  val={len(val_rows)}  skipped={dict(skipped)}\")\n",
++    "for name, rs in ((\"train\", train_rows), (\"val\", val_rows)):\n",
++    "    print(f\"  {name} by modality:\", dict(collections.Counter(r['modality'] for r in rs)))\n",
++    "if len(train_rows) < MIN_EXAMPLES_TARGET and not SMOKE_TEST:\n",
++    "    print(f\"WARNING: {len(train_rows)} train examples < target {MIN_EXAMPLES_TARGET}. Generate more data or lower the target.\")\n",
++    "if skipped[\"missing_output\"]:\n",
++    "    print(f\"NOTE: {skipped['missing_output']} rows had no assistant output and were skipped (expected while outputs are still being added).\")\n",
++    "\n",
++    "# output schema, inferred (so metrics keep working if the schema changes)\n",
++    "key_counts = collections.Counter(k for r in train_rows if isinstance(r[\"obj\"], dict) for k in r[\"obj\"])\n",
++    "n_obj = sum(isinstance(r[\"obj\"], dict) for r in train_rows)\n",
++    "REQUIRED_KEYS = sorted(k for k, c in key_counts.items() if n_obj and c / n_obj >= 0.95)\n",
++    "print(\"output keys required (present in >=95% of answers):\", REQUIRED_KEYS)\n",
++    "n_sys = collections.Counter(r[\"system\"] for r in train_rows)\n",
++    "print(f\"distinct system prompts: {len(n_sys)}\")\n",
++    "SYSTEM_PROMPT = n_sys.most_common(1)[0][0]\n",
++    "\n",
++    "DATASET_SHA = hashlib.sha256(\"\\n\".join(sorted(r[\"user\"] + \"\\x00\" + r[\"assistant\"] for r in train_rows)).encode()).hexdigest()\n",
++    "print(\"train-set sha256:\", DATASET_SHA[:16], \"...\")"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "9ca6b607",
++   "metadata": {},
++   "source": [
++    "## 5. Tokenizer, prompt rendering and loss masking (loss on the answer only)"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "0cf88e24",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from transformers import AutoTokenizer\n",
++    "\n",
++    "tok = AutoTokenizer.from_pretrained(BASE_MODEL, revision=BASE_MODEL_REVISION)\n",
++    "if tok.pad_token_id is None:\n",
++    "    tok.pad_token = tok.eos_token\n",
++    "EOS_TEXT = \"<|im_end|>\" if \"<|im_end|>\" in tok.get_vocab() else tok.eos_token\n",
++    "EOS_IDS = sorted({i for i in (tok.convert_tokens_to_ids(EOS_TEXT), tok.eos_token_id) if i is not None})\n",
++    "print(\"EOS text:\", repr(EOS_TEXT), \"| stop ids:\", EOS_IDS, \"| pad id:\", tok.pad_token_id)\n",
++    "\n",
++    "def render_prompt(system, user):\n",
++    "    \"\"\"Identical at train time and inference time. Thinking is disabled so the model answers directly.\"\"\"\n",
++    "    msgs = [{\"role\": \"system\", \"content\": system}, {\"role\": \"user\", \"content\": user}]\n",
++    "    return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)\n",
++    "\n",
++    "def encode(ex):\n",
++    "    p_ids = tok(render_prompt(ex[\"system\"], ex[\"user\"]), add_special_tokens=False)[\"input_ids\"]\n",
++    "    c_ids = tok(ex[\"assistant\"] + EOS_TEXT, add_special_tokens=False)[\"input_ids\"]\n",
++    "    return {\"input_ids\": p_ids + c_ids, \"labels\": [-100] * len(p_ids) + c_ids, \"n_prompt\": len(p_ids)}\n",
++    "\n",
++    "_demo = train_rows[0]\n",
++    "print(\"---- rendered training example (prompt part | answer part) ----\")\n",
++    "print(render_prompt(_demo[\"system\"], _demo[\"user\"])[-400:] + \"\\n  <<< answer starts here >>>\\n\" + _demo[\"assistant\"][:300] + EOS_TEXT)\n",
++    "_e = encode(_demo)\n",
++    "assert _e[\"input_ids\"][-1] in EOS_IDS, \"answer must end with the EOS token\"\n",
++    "\n",
++    "def build(rows, name):\n",
++    "    enc, dropped = [], collections.Counter()\n",
++    "    for r in rows:\n",
++    "        e = encode(r)\n",
++    "        if len(e[\"input_ids\"]) > MAX_SEQ_LEN: dropped[r[\"modality\"]] += 1; continue\n",
++    "        e[\"modality\"] = r[\"modality\"]; enc.append(e)\n",
++    "    if rows and sum(dropped.values()) / len(rows) > MAX_DROP_FRACTION:\n",
++    "        raise ValueError(f\"{name}: {sum(dropped.values())}/{len(rows)} examples are longer than MAX_SEQ_LEN={MAX_SEQ_LEN} \"\n",
++    "                         f\"({dict(dropped)}). Raise MAX_SEQ_LEN (and lower PER_DEVICE_BATCH) instead of training on a biased subset.\")\n",
++    "    L = sorted(len(e[\"input_ids\"]) for e in enc)\n",
++    "    if L:\n",
++    "        print(f\"{name}: kept {len(enc)}/{len(rows)} | tokens p50={L[len(L)//2]} p95={L[int(len(L)*.95)]} max={L[-1]} \"\n",
++    "              f\"| answer tokens avg={sum(len(e['input_ids'])-e['n_prompt'] for e in enc)/len(enc):.0f} | dropped (too long): {dict(dropped)}\")\n",
++    "    return enc\n",
++    "\n",
++    "train_enc, val_enc = build(train_rows, \"train\"), build(val_rows, \"val\")\n",
++    "total_tokens = sum(len(e[\"input_ids\"]) for e in train_enc)\n",
++    "print(f\"train tokens/epoch: {total_tokens/1e6:.2f}M\")\n",
++    "\n",
++    "class ListDS(torch.utils.data.Dataset):\n",
++    "    def __init__(self, items): self.items = items\n",
++    "    def __len__(self): return len(self.items)\n",
++    "    def __getitem__(self, i): return {\"input_ids\": self.items[i][\"input_ids\"], \"labels\": self.items[i][\"labels\"]}\n",
++    "\n",
++    "def collate(batch):\n",
++    "    n = max(len(b[\"input_ids\"]) for b in batch)\n",
++    "    ids = torch.full((len(batch), n), tok.pad_token_id, dtype=torch.long)\n",
++    "    lab = torch.full((len(batch), n), -100, dtype=torch.long)\n",
++    "    att = torch.zeros((len(batch), n), dtype=torch.long)\n",
++    "    for i, b in enumerate(batch):\n",
++    "        k = len(b[\"input_ids\"])\n",
++    "        ids[i, :k] = torch.tensor(b[\"input_ids\"]); lab[i, :k] = torch.tensor(b[\"labels\"]); att[i, :k] = 1\n",
++    "    return {\"input_ids\": ids, \"labels\": lab, \"attention_mask\": att}\n",
++    "\n",
++    "# keep evaluation cheap: a fixed, modality-stratified subset for loss; another for generation\n",
++    "def stratified(enc, n, seed=SEED):\n",
++    "    r = random.Random(seed); by = collections.defaultdict(list)\n",
++    "    for e in enc: by[e[\"modality\"]].append(e)\n",
++    "    per = max(1, n // max(1, len(by))); out = []\n",
++    "    for m, es in sorted(by.items()):\n",
++    "        r.shuffle(es); out += es[:per]\n",
++    "    return out[:n]\n",
++    "\n",
++    "val_loss_ds = ListDS(stratified(val_enc, 500))\n",
++    "print(\"val-loss examples:\", len(val_loss_ds))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "ee6b6134",
++   "metadata": {},
++   "source": [
++    "## 6. Model + LoRA"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "f37485d1",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from transformers import AutoModelForCausalLM\n",
++    "from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training\n",
++    "import torch.nn as nn, torch.nn.functional as F\n",
++    "\n",
++    "if METHOD == \"qlora\" and CUDA:\n",
++    "    from transformers import BitsAndBytesConfig\n",
++    "    qargs = dict(quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type=\"nf4\", bnb_4bit_use_double_quant=True,\n",
++    "                                                         bnb_4bit_compute_dtype=torch.bfloat16 if BF16 else torch.float16),\n",
++    "                 dtype=torch.bfloat16 if BF16 else torch.float16, device_map={\"\": 0})\n",
++    "else:\n",
++    "    # bf16 GPUs: bf16 weights. T4/P100/CPU: fp32 weights + fp16 autocast (safe against fp16 overflow, 0.8B fits easily)\n",
++    "    qargs = dict(dtype=torch.bfloat16 if BF16 else torch.float32)\n",
++    "\n",
++    "def _load(cls):\n",
++    "    return cls.from_pretrained(BASE_MODEL, revision=BASE_MODEL_REVISION, **qargs)\n",
++    "try:\n",
++    "    model = _load(AutoModelForCausalLM)\n",
++    "except Exception as e:\n",
++    "    print(\"AutoModelForCausalLM failed:\", type(e).__name__, str(e)[:200], \"\\n-> trying AutoModelForImageTextToText\")\n",
++    "    from transformers import AutoModelForImageTextToText\n",
++    "    model = _load(AutoModelForImageTextToText)\n",
++    "if not (METHOD == \"qlora\" and CUDA):\n",
++    "    model.to(DEVICE)\n",
++    "print(type(model).__name__, f\"| {sum(p.numel() for p in model.parameters())/1e6:.0f}M params\")\n",
++    "\n",
++    "if METHOD == \"qlora\" and CUDA:\n",
++    "    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)\n",
++    "\n",
++    "# LoRA on every linear layer of the language model; skip the vision tower, MTP head, embeddings, lm_head and tiny gating projections\n",
++    "EXCLUDE = (\"visual\", \"vision\", \"mtp\", \"lm_head\", \"embed\", \"merger\")\n",
++    "targets = [n for n, m in model.named_modules()\n",
++    "           if isinstance(m, nn.Linear) and not any(x in n for x in EXCLUDE) and min(m.in_features, m.out_features) >= 64]\n",
++    "print(f\"LoRA target modules: {len(targets)}  e.g. {collections.Counter(t.split('.')[-1] for t in targets).most_common(12)}\")\n",
++    "assert targets, \"no LoRA targets found\"\n",
++    "\n",
++    "model.config.use_cache = False\n",
++    "model = get_peft_model(model, LoraConfig(r=LORA_R, lora_alpha=LORA_ALPHA, lora_dropout=LORA_DROPOUT,\n",
++    "                                         target_modules=targets, task_type=\"CAUSAL_LM\"))\n",
++    "for p in model.parameters():\n",
++    "    if p.requires_grad: p.data = p.data.float()          # adapters in fp32 (required for fp16 GradScaler)\n",
++    "model.print_trainable_parameters()\n",
++    "try: model.enable_input_require_grads()\n",
++    "except Exception: pass"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "d6ab9945",
++   "metadata": {},
++   "source": [
++    "## 7. Train (MLflow run wraps training, evaluation and registration)"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "f3dc4962",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "import inspect\n",
++    "from transformers import Trainer, TrainingArguments, TrainerCallback, set_seed\n",
++    "from transformers.trainer_utils import get_last_checkpoint\n",
++    "set_seed(SEED)\n",
++    "\n",
++    "class SelectiveLossTrainer(Trainer):\n",
++    "    \"\"\"Cross-entropy on answer tokens only, applying lm_head to just those positions.\n",
++    "    Mathematically the same loss as the default, without materialising [batch, seq, 248k] logits.\"\"\"\n",
++    "    selective_ok = SELECTIVE_LOSS\n",
++    "\n",
++    "    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None, **kw):\n",
++    "        if self.selective_ok:\n",
++    "            try:\n",
++    "                labels = inputs[\"labels\"]\n",
++    "                base = model.get_base_model() if hasattr(model, \"get_base_model\") else model\n",
++    "                backbone = base.get_decoder() if hasattr(base, \"get_decoder\") else base.model\n",
++    "                h = backbone(input_ids=inputs[\"input_ids\"], attention_mask=inputs[\"attention_mask\"], use_cache=False).last_hidden_state\n",
++    "                keep = labels[:, 1:] != -100\n",
++    "                tgt = labels[:, 1:][keep]\n",
++    "                logits = base.get_output_embeddings()(h[:, :-1][keep]).float()\n",
++    "                ce = F.cross_entropy(logits, tgt, reduction=\"sum\")\n",
++    "                loss = ce / (num_items_in_batch if num_items_in_batch is not None else tgt.numel())\n",
++    "                return (loss, {\"loss\": loss}) if return_outputs else loss\n",
++    "            except Exception as e:\n",
++    "                self.selective_ok = False\n",
++    "                print(f\"[selective loss disabled -> standard loss] {type(e).__name__}: {str(e)[:200]}\")\n",
++    "        return super().compute_loss(model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch, **kw)\n",
++    "\n",
++    "class TimeBudget(TrainerCallback):\n",
++    "    def on_step_end(self, args, state, control, **kw):\n",
++    "        if (time.time() - T0) / 3600 > TIME_BUDGET_HOURS:\n",
++    "            print(f\"Time budget of {TIME_BUDGET_HOURS} h reached at step {state.global_step}: stopping and saving.\")\n",
++    "            control.should_save = True; control.should_training_stop = True\n",
++    "        return control\n",
++    "\n",
++    "steps_per_epoch = max(1, math.ceil(len(train_enc) / (PER_DEVICE_BATCH * GRAD_ACCUM)))\n",
++    "total_steps = 8 if SMOKE_TEST else steps_per_epoch * EPOCHS\n",
++    "RUN_NAME = f\"qwen35-0.8b-{METHOD}-r{LORA_R}-n{len(train_enc)}-{time.strftime('%Y%m%d-%H%M')}\"\n",
++    "\n",
++    "def make_args(**kw):\n",
++    "    \"\"\"Drops arguments this transformers version does not know instead of crashing.\"\"\"\n",
++    "    valid = set(inspect.signature(TrainingArguments.__init__).parameters)\n",
++    "    for old_k, new_k in ((\"gradient_checkpointing\", \"activation_checkpointing\"), (\"gradient_checkpointing_kwargs\", \"activation_checkpointing_kwargs\")):\n",
++    "        if old_k in kw and new_k in valid:\n",
++    "            kw[new_k] = kw.pop(old_k)                      # renamed in transformers v5\n",
++    "    dropped = [k for k in kw if k not in valid]\n",
++    "    if dropped: print(\"TrainingArguments: ignoring unknown\", dropped)\n",
++    "    return TrainingArguments(**{k: v for k, v in kw.items() if k in valid})\n",
++    "\n",
++    "args = make_args(\n",
++    "    output_dir=OUTPUT_DIR, run_name=RUN_NAME, report_to=[\"mlflow\"],\n",
++    "    num_train_epochs=EPOCHS, max_steps=total_steps if SMOKE_TEST else -1,\n",
++    "    per_device_train_batch_size=PER_DEVICE_BATCH, per_device_eval_batch_size=PER_DEVICE_BATCH,\n",
++    "    gradient_accumulation_steps=GRAD_ACCUM, learning_rate=LEARNING_RATE, weight_decay=WEIGHT_DECAY,\n",
++    "    lr_scheduler_type=\"cosine\", warmup_steps=max(1, int(WARMUP_FRACTION * total_steps)), max_grad_norm=1.0,\n",
++    "    optim=\"adamw_torch\", bf16=BF16, fp16=(CUDA and not BF16),\n",
++    "    gradient_checkpointing=True, gradient_checkpointing_kwargs={\"use_reentrant\": False},\n",
++    "    eval_strategy=\"steps\", eval_steps=EVAL_EVERY_STEPS, save_strategy=\"steps\", save_steps=SAVE_EVERY_STEPS, save_total_limit=2,\n",
++    "    logging_steps=10, prediction_loss_only=True, remove_unused_columns=False, label_names=[\"labels\"],\n",
++    "    dataloader_num_workers=2 if CUDA else 0, seed=SEED, data_seed=SEED, use_cpu=not CUDA,\n",
++    ")\n",
++    "\n",
++    "trainer = SelectiveLossTrainer(model=model, args=args, train_dataset=ListDS(train_enc), eval_dataset=val_loss_ds,\n",
++    "                               data_collator=collate, processing_class=tok, callbacks=[TimeBudget()])\n",
++    "resume = get_last_checkpoint(OUTPUT_DIR) if os.path.isdir(OUTPUT_DIR) else None\n",
++    "print(f\"{len(train_enc)} examples | {steps_per_epoch} steps/epoch | {total_steps if SMOKE_TEST else steps_per_epoch*EPOCHS} total steps \"\n",
++    "      f\"| effective batch {PER_DEVICE_BATCH*GRAD_ACCUM} | resume: {resume}\")\n",
++    "\n",
++    "def resolved_base_sha():\n",
++    "    try:\n",
++    "        from huggingface_hub import model_info\n",
++    "        return model_info(BASE_MODEL, revision=BASE_MODEL_REVISION).sha\n",
++    "    except Exception:\n",
++    "        return None\n",
++    "\n",
++    "run = mlflow.start_run(run_name=RUN_NAME)\n",
++    "RUN_ID = run.info.run_id\n",
++    "mlflow.log_params({\n",
++    "    \"base_model\": BASE_MODEL, \"base_model_revision\": BASE_MODEL_REVISION or \"unpinned\", \"base_model_sha\": resolved_base_sha() or \"unknown\",\n",
++    "    \"method\": METHOD, \"lora_r\": LORA_R, \"lora_alpha\": LORA_ALPHA, \"lora_dropout\": LORA_DROPOUT, \"lora_n_target_modules\": len(targets),\n",
++    "    \"max_seq_len\": MAX_SEQ_LEN, \"selective_loss\": SELECTIVE_LOSS, \"normalize_json\": NORMALIZE_JSON, \"smoke_test\": SMOKE_TEST,\n",
++    "    \"n_train\": len(train_enc), \"n_val\": len(val_enc), \"train_tokens_per_epoch\": total_tokens,\n",
++    "    \"dataset_sha256\": DATASET_SHA, \"seed\": SEED, \"precision\": \"bf16\" if BF16 else (\"fp32-weights+fp16-autocast\" if CUDA else \"fp32-cpu\"),\n",
++    "    \"transformers\": transformers.__version__, \"peft\": peft.__version__, \"torch\": torch.__version__,\n",
++    "})\n",
++    "for _m, _c in collections.Counter(e[\"modality\"] for e in train_enc).items():\n",
++    "    mlflow.log_param(f\"n_train_{_m}\", _c)\n",
++    "mlflow.set_tags({\"stage\": \"candidate\", \"kaggle\": str(ON_KAGGLE), \"output_keys\": \",\".join(REQUIRED_KEYS)[:250]})\n",
++    "mlflow.log_dict({\"cards\": dataset_cards, \"train_files\": train_files, \"val_files\": val_files, \"skipped\": dict(skipped)}, \"data/dataset_info.json\")\n",
++    "\n",
++    "try:\n",
++    "    train_result = trainer.train(resume_from_checkpoint=resume)\n",
++    "    print(\"training done:\", {k: round(v, 4) for k, v in train_result.metrics.items() if isinstance(v, float)})\n",
++    "    print(\"selective loss active:\", trainer.selective_ok)\n",
++    "    mlflow.set_tag(\"selective_loss_active\", str(trainer.selective_ok))\n",
++    "except BaseException:\n",
++    "    mlflow.set_tag(\"stage\", \"failed\"); mlflow.end_run(status=\"FAILED\"); raise"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "91254295",
++   "metadata": {},
++   "source": [
++    "## 8. Evaluate on held-out examples (generation)\n",
++    "\n",
++    "Schema-agnostic checks: the answer parses as JSON, has the required keys inferred from your data, and every short\n",
++    "scalar field (severity, recommendation, drift flags, ...) matches the reference answer exactly. Broken down per modality."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "331ab52f",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "model.eval(); model.config.use_cache = True\n",
++    "try: model.gradient_checkpointing_disable()\n",
++    "except Exception: pass\n",
++    "\n",
++    "@torch.no_grad()\n",
++    "def generate(prompts, max_new_tokens=MAX_NEW_TOKENS, bs=EVAL_GEN_BATCH):\n",
++    "    order = sorted(range(len(prompts)), key=lambda i: len(prompts[i])); out = [None] * len(prompts)\n",
++    "    tok.padding_side = \"left\"\n",
++    "    for s in range(0, len(order), bs):\n",
++    "        idx = order[s:s + bs]\n",
++    "        enc = tok([prompts[i] for i in idx], return_tensors=\"pt\", padding=True, add_special_tokens=False).to(DEVICE)\n",
++    "        with torch.autocast(device_type=\"cuda\", dtype=torch.float16, enabled=(CUDA and not BF16)), \\\n",
++    "             torch.autocast(device_type=\"cuda\", dtype=torch.bfloat16, enabled=(CUDA and BF16)):\n",
++    "            gen = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False, eos_token_id=EOS_IDS,\n",
++    "                                 pad_token_id=tok.pad_token_id, use_cache=True)\n",
++    "        for j, i in enumerate(idx):\n",
++    "            out[i] = tok.decode(gen[j, enc[\"input_ids\"].shape[1]:], skip_special_tokens=True).strip()\n",
++    "    tok.padding_side = \"right\"\n",
++    "    return out\n",
++    "\n",
++    "def parse_json(text):\n",
++    "    try: return json.loads(text), True\n",
++    "    except Exception: pass\n",
++    "    m = re.search(r\"\\{.*\\}\", text, re.S)\n",
++    "    if m:\n",
++    "        try: return json.loads(m.group(0)), False\n",
++    "        except Exception: pass\n",
++    "    return None, False\n",
++    "\n",
++    "def is_scalar_label(v):\n",
++    "    return isinstance(v, bool) or (isinstance(v, str) and len(v) <= 24) or (isinstance(v, int) and not isinstance(v, bool))\n",
++    "\n",
++    "def score(pred_text, ref_obj):\n",
++    "    obj, strict = parse_json(pred_text)\n",
++    "    r = {\"json_strict\": strict, \"json_loose\": obj is not None, \"keys_ok\": False, \"fields\": {}}\n",
++    "    if isinstance(obj, dict) and isinstance(ref_obj, dict):\n",
++    "        r[\"keys_ok\"] = all(k in obj for k in REQUIRED_KEYS)\n",
++    "        for k, v in ref_obj.items():                                    # top level and one level down\n",
++    "            if is_scalar_label(v): r[\"fields\"][k] = (obj.get(k) == v)\n",
++    "            elif isinstance(v, dict):\n",
++    "                for k2, v2 in v.items():\n",
++    "                    if is_scalar_label(v2): r[\"fields\"][f\"{k}.{k2}\"] = (isinstance(obj.get(k), dict) and obj[k].get(k2) == v2)\n",
++    "    elif isinstance(ref_obj, dict):\n",
++    "        for k, v in ref_obj.items():\n",
++    "            if is_scalar_label(v): r[\"fields\"][k] = False\n",
++    "    return r\n",
++    "\n",
++    "eval_rows = [r for r in val_rows if len(encode(r)[\"input_ids\"]) <= MAX_SEQ_LEN]\n",
++    "by_mod = collections.defaultdict(list)\n",
++    "for r in eval_rows: by_mod[r[\"modality\"]].append(r)\n",
++    "_rng = random.Random(SEED); eval_pick = []\n",
++    "for m, rs in sorted(by_mod.items()):\n",
++    "    _rng.shuffle(rs); eval_pick += rs[:max(1, N_EVAL_GEN // max(1, len(by_mod)))]\n",
++    "eval_pick = eval_pick[:N_EVAL_GEN]\n",
++    "print(f\"generating for {len(eval_pick)} held-out examples ...\")\n",
++    "t_gen = time.time()\n",
++    "preds = generate([render_prompt(r[\"system\"], r[\"user\"]) for r in eval_pick])\n",
++    "print(f\"done in {time.time()-t_gen:.0f}s ({(time.time()-t_gen)/max(1,len(eval_pick)):.2f}s/example)\")\n",
++    "\n",
++    "scores = [score(p, r[\"obj\"]) for p, r in zip(preds, eval_pick)]\n",
++    "def summarize(idx):\n",
++    "    n = len(idx); s = [scores[i] for i in idx]; out = {\"n\": n}\n",
++    "    if not n: return out\n",
++    "    out[\"json_strict_rate\"] = sum(x[\"json_strict\"] for x in s) / n\n",
++    "    out[\"json_loose_rate\"] = sum(x[\"json_loose\"] for x in s) / n\n",
++    "    out[\"required_keys_rate\"] = sum(x[\"keys_ok\"] for x in s) / n\n",
++    "    fa = collections.defaultdict(list)\n",
++    "    for x in s:\n",
++    "        for k, v in x[\"fields\"].items(): fa[k].append(v)\n",
++    "    out[\"field_acc\"] = {k: sum(v) / len(v) for k, v in fa.items()}\n",
++    "    out[\"field_acc_mean\"] = sum(out[\"field_acc\"].values()) / len(out[\"field_acc\"]) if out[\"field_acc\"] else None\n",
++    "    return out\n",
++    "\n",
++    "overall = summarize(list(range(len(eval_pick))))\n",
++    "per_mod = {m: summarize([i for i, r in enumerate(eval_pick) if r[\"modality\"] == m]) for m in sorted(by_mod)}\n",
++    "print(json.dumps({\"overall\": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in overall.items() if k != \"field_acc\"}}, indent=1))\n",
++    "print(\"field accuracy:\", {k: round(v, 3) for k, v in overall.get(\"field_acc\", {}).items()})\n",
++    "for m, s in per_mod.items():\n",
++    "    print(f\"  {m:12s} n={s['n']:4d} json={s.get('json_strict_rate', 0):.3f} keys={s.get('required_keys_rate', 0):.3f} fields={s.get('field_acc_mean') or 0:.3f}\")\n",
++    "\n",
++    "metrics = {\"eval_gen_n\": overall[\"n\"], \"eval_json_strict_rate\": overall.get(\"json_strict_rate\", 0), \"eval_json_loose_rate\": overall.get(\"json_loose_rate\", 0),\n",
++    "           \"eval_required_keys_rate\": overall.get(\"required_keys_rate\", 0), \"eval_field_acc_mean\": overall.get(\"field_acc_mean\") or 0}\n",
++    "for k, v in overall.get(\"field_acc\", {}).items(): metrics[\"eval_field_\" + re.sub(r\"[^A-Za-z0-9_.-]\", \"_\", k)] = v\n",
++    "for m, s in per_mod.items():\n",
++    "    for k in (\"json_strict_rate\", \"required_keys_rate\", \"field_acc_mean\"):\n",
++    "        if s.get(k) is not None: metrics[f\"eval_{m}_{k}\"] = s[k]\n",
++    "mlflow.log_metrics(metrics)\n",
++    "mlflow.log_dict({\"overall\": overall, \"per_modality\": per_mod}, \"eval/summary.json\")\n",
++    "mlflow.log_dict([{\"modality\": r[\"modality\"], \"prompt\": r[\"user\"], \"reference\": r[\"assistant\"], \"prediction\": p, \"score\": s}\n",
++    "                 for r, p, s in zip(eval_pick, preds, scores)][:100], \"eval/sample_predictions.json\")\n",
++    "print(\"\\nexample prediction vs reference:\\n\", preds[0][:500], \"\\n---\\n\", eval_pick[0][\"assistant\"][:500])"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "9f2d9a45",
++   "metadata": {},
++   "source": [
++    "## 9. Save the adapter, log it to MLflow and register a model version"
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "4e5ff2d3",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "shutil.rmtree(ADAPTER_DIR, ignore_errors=True)\n",
++    "model.save_pretrained(ADAPTER_DIR)\n",
++    "tok.save_pretrained(ADAPTER_DIR)\n",
++    "\n",
++    "contract = {\n",
++    "    \"base_model\": BASE_MODEL, \"base_model_revision\": BASE_MODEL_REVISION, \"method\": METHOD,\n",
++    "    \"chat_template_kwargs\": {\"enable_thinking\": False}, \"add_generation_prompt\": True,\n",
++    "    \"eos_text\": EOS_TEXT, \"eos_ids\": EOS_IDS, \"max_seq_len\": MAX_SEQ_LEN, \"max_new_tokens\": MAX_NEW_TOKENS,\n",
++    "    \"system_prompt\": SYSTEM_PROMPT, \"n_system_prompts\": len(n_sys), \"required_output_keys\": REQUIRED_KEYS,\n",
++    "    \"input_format\": \"compact text summary ([DATASETS] ... [NOT EVALUATED] ...) exactly as in the training user turns\",\n",
++    "    \"output_format\": \"single JSON object, compact separators\", \"dataset_sha256\": DATASET_SHA,\n",
++    "    \"modalities\": sorted({e[\"modality\"] for e in train_enc}), \"transformers\": transformers.__version__, \"peft\": peft.__version__,\n",
++    "}\n",
++    "Path(f\"{ADAPTER_DIR}/driftguard_contract.json\").write_text(json.dumps(contract, indent=2))\n",
++    "\n",
++    "INFERENCE_PY = r\"\"\"\\\"\\\"\\\"DriftGuard interpreter inference. Generated by the training notebook; reads driftguard_contract.json next to the adapter.\n",
++    "\n",
++    "    bundle = load(\"path/to/adapter\")                       # base model from the Hub + this LoRA adapter, merged for speed\n",
++    "    result = interpret(bundle, prompt_text)                # prompt_text = the compact summary, same format as training\n",
++    "\\\"\\\"\\\"\n",
++    "import json, re, torch\n",
++    "from pathlib import Path\n",
++    "from transformers import AutoModelForCausalLM, AutoTokenizer\n",
++    "from peft import PeftModel\n",
++    "\n",
++    "\n",
++    "def load(adapter_dir, device=None, merge=True):\n",
++    "    adapter_dir = Path(adapter_dir)\n",
++    "    contract = json.loads((adapter_dir / \"driftguard_contract.json\").read_text())\n",
++    "    device = device or (\"cuda\" if torch.cuda.is_available() else \"cpu\")\n",
++    "    dtype = torch.float16 if device == \"cuda\" else torch.float32\n",
++    "    tok = AutoTokenizer.from_pretrained(adapter_dir)\n",
++    "    model = AutoModelForCausalLM.from_pretrained(contract[\"base_model\"], revision=contract.get(\"base_model_revision\"), dtype=dtype)\n",
++    "    model = PeftModel.from_pretrained(model, adapter_dir)\n",
++    "    if merge:\n",
++    "        model = model.merge_and_unload()\n",
++    "    return {\"tok\": tok, \"model\": model.to(device).eval(), \"contract\": contract, \"device\": device}\n",
++    "\n",
++    "\n",
++    "@torch.no_grad()\n",
++    "def interpret(bundle, prompt_text, system=None, max_new_tokens=None):\n",
++    "    tok, model, c = bundle[\"tok\"], bundle[\"model\"], bundle[\"contract\"]\n",
++    "    msgs = [{\"role\": \"system\", \"content\": system or c[\"system_prompt\"]}, {\"role\": \"user\", \"content\": prompt_text}]\n",
++    "    text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **c[\"chat_template_kwargs\"])\n",
++    "    enc = tok(text, return_tensors=\"pt\", add_special_tokens=False).to(bundle[\"device\"])\n",
++    "    out = model.generate(**enc, max_new_tokens=max_new_tokens or c[\"max_new_tokens\"], do_sample=False,\n",
++    "                         eos_token_id=c[\"eos_ids\"], pad_token_id=tok.pad_token_id)\n",
++    "    raw = tok.decode(out[0, enc[\"input_ids\"].shape[1]:], skip_special_tokens=True).strip()\n",
++    "    m = re.search(r\"\\{.*\\}\", raw, re.S)\n",
++    "    try:\n",
++    "        return json.loads(m.group(0) if m else raw)\n",
++    "    except Exception as e:\n",
++    "        raise RuntimeError(f\"model returned invalid JSON: {raw[:200]!r}\") from e\n",
++    "\"\"\"\n",
++    "Path(f\"{ADAPTER_DIR}/inference.py\").write_text(INFERENCE_PY.replace('\\\\\"\\\\\"\\\\\"', '\"\"\"'))\n",
++    "\n",
++    "mlflow.log_dict(contract, \"driftguard_contract.json\")\n",
++    "mlflow.log_text(\"\\n\".join(f\"{m.__name__}=={m.__version__}\" for m in (torch, transformers, peft, mlflow)), \"requirements_pinned.txt\")\n",
++    "\n",
++    "# The adapter is logged as a real MLflow model (pyfunc) so it can be registered, versioned, aliased and loaded by URI.\n",
++    "PYFUNC_PY = r\"\"\"import json, importlib.util\n",
++    "import mlflow\n",
++    "from mlflow.pyfunc import PythonModel\n",
++    "\n",
++    "\n",
++    "class DriftInterpreter(PythonModel):\n",
++    "    def load_context(self, context):\n",
++    "        adapter = context.artifacts[\"adapter\"]\n",
++    "        spec = importlib.util.spec_from_file_location(\"dg_inference\", adapter + \"/inference.py\")\n",
++    "        self._mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(self._mod)\n",
++    "        self._bundle = self._mod.load(adapter)\n",
++    "\n",
++    "    def predict(self, context, model_input, params=None):\n",
++    "        if hasattr(model_input, \"to_dict\"): prompts = model_input[\"prompt\"].tolist()\n",
++    "        elif isinstance(model_input, dict): prompts = model_input[\"prompt\"]; prompts = [prompts] if isinstance(prompts, str) else list(prompts)\n",
++    "        else: prompts = list(model_input)\n",
++    "        return [json.dumps(self._mod.interpret(self._bundle, p)) for p in prompts]\n",
++    "\n",
++    "\n",
++    "mlflow.models.set_model(DriftInterpreter())\n",
++    "\"\"\"\n",
++    "Path(f\"{WORK_DIR}/driftguard_pyfunc.py\").write_text(PYFUNC_PY)\n",
++    "\n",
++    "version = None\n",
++    "try:\n",
++    "    from mlflow.models.signature import ModelSignature\n",
++    "    from mlflow.types.schema import Schema, ColSpec\n",
++    "    from mlflow.tracking import MlflowClient\n",
++    "    sig = ModelSignature(inputs=Schema([ColSpec(\"string\", \"prompt\")]), outputs=Schema([ColSpec(\"string\")]))\n",
++    "    kw = dict(python_model=f\"{WORK_DIR}/driftguard_pyfunc.py\", artifacts={\"adapter\": ADAPTER_DIR}, signature=sig,\n",
++    "              pip_requirements=[f\"torch>={torch.__version__.split('+')[0]}\", f\"transformers>={transformers.__version__}\", f\"peft>={peft.__version__}\", \"accelerate\"],\n",
++    "              registered_model_name=REGISTERED_MODEL_NAME)\n",
++    "    try: info = mlflow.pyfunc.log_model(name=\"model\", **kw)                 # MLflow >= 3\n",
++    "    except TypeError: info = mlflow.pyfunc.log_model(artifact_path=\"model\", **kw)   # MLflow 2.x\n",
++    "    client = MlflowClient()\n",
++    "    version = getattr(info, \"registered_model_version\", None) or max(int(v.version) for v in client.search_model_versions(f\"name='{REGISTERED_MODEL_NAME}'\"))\n",
++    "    try: client.set_registered_model_alias(REGISTERED_MODEL_NAME, \"candidate\", str(version))\n",
++    "    except Exception: pass\n",
++    "    for k, v in {\"base_model\": BASE_MODEL, \"dataset_sha256\": DATASET_SHA[:16], \"json_strict_rate\": f\"{metrics['eval_json_strict_rate']:.3f}\"}.items():\n",
++    "        try: client.set_model_version_tag(REGISTERED_MODEL_NAME, str(version), k, v)\n",
++    "        except Exception: pass\n",
++    "    print(f\"Registered '{REGISTERED_MODEL_NAME}' version {version} (alias: candidate) -> models:/{REGISTERED_MODEL_NAME}@candidate\")\n",
++    "except Exception as e:\n",
++    "    print(f\"Model registry step failed ({type(e).__name__}: {str(e)[:300]}). Falling back to plain artifacts.\")\n",
++    "    mlflow.log_artifacts(ADAPTER_DIR, artifact_path=\"adapter\")\n",
++    "    mlflow.set_tag(\"registry\", \"failed\")\n",
++    "\n",
++    "if LOG_MERGED_MODEL:\n",
++    "    try:\n",
++    "        merged = model.merge_and_unload().to(torch.float16)\n",
++    "        mdir = f\"{WORK_DIR}/merged\"; shutil.rmtree(mdir, ignore_errors=True)\n",
++    "        merged.save_pretrained(mdir, safe_serialization=True); tok.save_pretrained(mdir)\n",
++    "        mlflow.log_artifacts(mdir, artifact_path=\"merged\")\n",
++    "        print(\"merged model logged\")\n",
++    "    except Exception as e:\n",
++    "        print(\"merged model skipped:\", type(e).__name__, str(e)[:200])\n",
++    "\n",
++    "mlflow.log_metric(\"wall_clock_minutes\", (time.time() - T0) / 60)\n",
++    "mlflow.end_run()\n",
++    "\n",
++    "# a copy that survives even if the tracking server is unreachable: download \"adapter.zip\" from the notebook output\n",
++    "with zipfile.ZipFile(f\"{WORK_DIR}/adapter.zip\", \"w\", zipfile.ZIP_DEFLATED) as z:\n",
++    "    for p in Path(ADAPTER_DIR).rglob(\"*\"): z.write(p, p.relative_to(ADAPTER_DIR))\n",
++    "print(f\"\\nDone in {(time.time()-T0)/60:.1f} min | run id {RUN_ID} | adapter: {ADAPTER_DIR} (+ adapter.zip)\")"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "6551a68d",
++   "metadata": {},
++   "source": [
++    "## 10. Using the model in DriftGuard\n",
++    "\n",
++    "Load a registered version by URI (the same files are also in `adapter.zip` in the notebook output):\n",
++    "\n",
++    "```python\n",
++    "import mlflow, pandas as pd\n",
++    "mlflow.set_tracking_uri(...)                       # same MLFLOW_* env vars as above\n",
++    "model = mlflow.pyfunc.load_model(\"models:/driftguard-interpreter@candidate\")   # downloads base model from the Hub + adapter\n",
++    "print(model.predict(pd.DataFrame({\"prompt\": [prompt_text]}))[0])               # JSON string\n",
++    "```\n",
++    "\n",
++    "Or without MLflow: `from inference import load, interpret` (from the adapter folder) -> `interpret(load(adapter_dir), prompt_text)`.\n",
++    "Promote by moving the alias (`candidate` -> `champion`) once you are happy with the evaluation numbers.\n",
++    "\n",
++    "Things to reconcile in the DriftGuard repo (not changed by this notebook):\n",
++    "\n",
++    "* **Input format.** `backend/services/llm_service.py::build_llm_input` passes a *dict*; this model is trained on the *compact text summary*\n",
++    "  your dataset notebooks generate. `interpret_drift(input_data)` needs a function that renders the dict into that same text.\n",
++    "* **Output schema.** The app validates against `LLMInterpretation` (`overall_conclusion`, `drift_assessment{drift_detected,severity,confidence}`, `findings`,\n",
++    "  `possible_causes`, `recommendations`, `limitations`). Your example sample answers use a different set of keys (`meaningful_drift`, `severity`, `recommendation`, ...).\n",
++    "  Whichever schema the final outputs use, either match it to `LLMInterpretation` in the data, or add a mapping step in `drift_interpreter.py`.\n",
++    "* **Versions.** `mlops/requirements-train.txt` pins `transformers<5`; Qwen3.5 needs v5, so serving must use transformers >= 5."
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "metadata": {},
++   "source": [
++    "## Next: put this model into DriftGuard\n",
++    "1. Download `adapter.zip` from this notebook's output.\n",
++    "2. Local app: `cd backend && pip install -r requirements-llm.txt && python -m models.llms.drift_interpreter --install-adapter adapter.zip`, then `--check`.\n",
++    "3. AWS: upload `adapter.zip` to S3, run the **Register notebook model** workflow, then approve the new package in the SageMaker Model Registry. The rollout starts by itself (see `docs/MLOPS.md`).\n",
++    "The model only interprets the data types listed in `driftguard_contract.json` (`modalities`). The current dataset has no time-series examples, so time-series jobs get no interpretation until you add them."
++   ]
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  },
++  "language_info": {
++   "name": "python"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+\ No newline at end of file
+diff --git a/mlops/requirements-serve.txt b/mlops/requirements-serve.txt
+new file mode 100644
+index 0000000..2e6e397
+--- /dev/null
++++ b/mlops/requirements-serve.txt
+@@ -0,0 +1,6 @@
++# Inference image only (serving/Dockerfile). Qwen3.5 needs transformers >= 5; training (requirements-train.txt) stays on 4.x.
++-r requirements.txt
++torch>=2.3
++transformers>=5.0
++peft>=0.17
++accelerate>=1.0
+diff --git a/mlops/serving/Dockerfile b/mlops/serving/Dockerfile
+index 4018c26..c9a8e24 100644
+--- a/mlops/serving/Dockerfile
++++ b/mlops/serving/Dockerfile
+@@ -2,8 +2,8 @@
+ FROM pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt/program MODEL_DIR=/opt/ml/model
+ WORKDIR /opt/program
+-COPY requirements.txt requirements-train.txt ./
+-RUN pip install --no-cache-dir -r requirements-train.txt "fastapi>=0.110" "uvicorn[standard]>=0.29"
++COPY requirements.txt requirements-serve.txt ./
++RUN pip install --no-cache-dir -r requirements-serve.txt "fastapi>=0.110" "uvicorn[standard]>=0.29"
+ COPY driftguard_mlops ./driftguard_mlops
+ COPY config ./config
+ COPY serving ./serving
+diff --git a/mlops/serving/app.py b/mlops/serving/app.py
+index 7cc9d5a..c3d1c34 100644
+--- a/mlops/serving/app.py
++++ b/mlops/serving/app.py
+@@ -1,6 +1,6 @@
+ """SageMaker-compatible inference server for the interpreter (GET /ping, POST /invocations on port 8080).
+ 
+-Loads base model + LoRA adapter from /opt/ml/model. Never returns an interpretation that fails the output contract
++Loads base model + LoRA adapter from /opt/ml/model with the prompt settings it was trained with (runtime.py). Never returns an interpretation that fails the output contract
+ or contradicts the numeric input; it returns an error instead and the app shows that error.
+ """
+ import os
+@@ -53,12 +53,17 @@ def invocations(payload: dict):
+     except Exception as e:
+         raise HTTPException(422, f"invalid input: {str(e)[:200]}")
+     from driftguard_mlops.predict import generate_one
++    from driftguard_mlops.runtime import UnsupportedModality, check_modality
++    try:
++        check_modality(STATE["tok"].dg_meta, inp.dataset_type)
++    except UnsupportedModality as e:
++        raise HTTPException(422, str(e))
+     t0 = time.time()
+     with LOCK:
+         raw = generate_one(STATE["model"], STATE["tok"], payload)
+     parsed = extract_json(raw)
+     if parsed is None:
+-        raise HTTPException(502, "model did not return JSON")
++        raise HTTPException(502, "model did not return JSON (the answer may have been cut off)")
+     try:
+         out = InterpreterOutput.model_validate(parsed)
+     except Exception:
+diff --git a/mlops/tests/test_core.py b/mlops/tests/test_core.py
+index 5c8c711..9470816 100644
+--- a/mlops/tests/test_core.py
++++ b/mlops/tests/test_core.py
+@@ -27,6 +27,14 @@ def test_output_contract_matches_backend_schema():
+     assert set(InterpreterOutput.model_fields["drift_assessment"].annotation.model_fields) == set(LLMInterpretation.model_fields["drift_assessment"].annotation.model_fields)
+ 
+ 
++def test_backend_interpreter_uses_the_training_prompt_format():
++    from models.llms import drift_interpreter as di
++    from driftguard_mlops.prompting import SYSTEM_PROMPT, compact
++    assert di.FALLBACK_SYSTEM_PROMPT == SYSTEM_PROMPT
++    sample = {"b": [1, {"z": 1, "a": "\u00e9"}], "a": None, "c": 1.5}
++    assert di.compact(sample) == compact(sample)
++
++
+ def test_extract_json_handles_noise():
+     assert extract_json('Sure! ```json\n{"a": {"b": "}"}}\n``` done') == {"a": {"b": "}"}}
+     assert extract_json("no json here") is None
+diff --git a/mlops/tests/test_runtime_register.py b/mlops/tests/test_runtime_register.py
+new file mode 100644
+index 0000000..c4c8db6
+--- /dev/null
++++ b/mlops/tests/test_runtime_register.py
+@@ -0,0 +1,108 @@
++"""Serving prompt parity, adapter registration and idempotent deploy. No GPU, no AWS."""
++import json
++import tarfile
++import zipfile
++from unittest import mock
++
++import pytest
++
++from driftguard_mlops import deploy, runtime
++from driftguard_mlops.prompting import SYSTEM_PROMPT, compact
++from driftguard_mlops.register_adapter import AdapterError, register_adapter
++
++CONTRACT = {"base_model": "Qwen/Qwen3.5-0.8B", "system_prompt": "TRAINED", "chat_template_kwargs": {"enable_thinking": False},
++            "eos_ids": [5], "max_new_tokens": 640, "modalities": ["vision", "text"], "dataset_sha256": "ab" * 32}
++
++
++def _adapter(folder, contract=CONTRACT, skip=()):
++    folder.mkdir(parents=True, exist_ok=True)
++    for f in ("adapter_config.json", "adapter_model.safetensors", "tokenizer_config.json"):
++        if f not in skip:
++            (folder / f).write_bytes(b"x" + f.encode())
++    if "driftguard_contract.json" not in skip:
++        (folder / "driftguard_contract.json").write_text(json.dumps(contract))
++    return folder
++
++
++def test_read_meta_uses_contract_and_lifts_short_token_limit(tmp_path):
++    m = runtime.read_meta(str(_adapter(tmp_path / "a")))
++    assert m["system_prompt"] == "TRAINED" and m["template_kwargs"] == {"enable_thinking": False} and m["eos_ids"] == [5]
++    assert m["max_new_tokens"] == runtime.MIN_NEW_TOKENS          # the notebook's 640 would cut answers off
++    assert m["modalities"] == ["vision", "text"]
++
++
++def test_unknown_modality_list_from_old_contract_means_no_guard(tmp_path):
++    m = runtime.read_meta(str(_adapter(tmp_path / "a", {**CONTRACT, "modalities": ["unknown"]})))
++    assert m["modalities"] is None
++    runtime.check_modality(m, "timeseries")
++
++
++def test_check_modality_blocks_untrained_type(tmp_path):
++    m = runtime.read_meta(str(_adapter(tmp_path / "a")))
++    runtime.check_modality(m, "vision")
++    with pytest.raises(runtime.UnsupportedModality, match="timeseries"):
++        runtime.check_modality(m, "timeseries")
++
++
++def test_model_config_folder_keeps_repo_prompt(tmp_path):
++    (tmp_path / "model_config.json").write_text(json.dumps({"base_model_id": "b/m"}))
++    m = runtime.read_meta(str(tmp_path))
++    assert m["base_model"] == "b/m" and m["system_prompt"] == SYSTEM_PROMPT and m["template_kwargs"] == {}
++
++
++def test_build_prompt_is_the_training_prompt():
++    class Tok:
++        dg_meta = {"system_prompt": "S", "template_kwargs": {"enable_thinking": False}}
++        def apply_chat_template(self, msgs, tokenize, add_generation_prompt, **kw):
++            self.seen = (msgs, kw)
++            return "p"
++    t = Tok()
++    assert runtime.build_prompt(t, {"b": 1, "a": 2}) == "p"
++    assert t.seen == ([{"role": "system", "content": "S"}, {"role": "user", "content": compact({"a": 2, "b": 1})}], {"enable_thinking": False})
++
++
++def test_register_adapter_zip_builds_root_level_tar_and_registers(tmp_path):
++    src = _adapter(tmp_path / "src")
++    zp = tmp_path / "adapter.zip"
++    with zipfile.ZipFile(zp, "w") as z:
++        for f in src.iterdir():
++            z.write(f, f.name)
++    s3, reg = mock.MagicMock(), mock.MagicMock()
++    reg.register.return_value = "arn:pkg"
++    uploaded = {}
++    s3.upload_file.side_effect = lambda path, bucket, key, ExtraArgs=None: uploaded.update(bucket=bucket, key=key, names=tarfile.open(path).getnames())
++    res = register_adapter(str(zp), "s3://bkt/ct/adapters", "img:1", reg, s3, {"json_strict_rate": 0.97})
++    assert res["package_arn"] == "arn:pkg" and uploaded["bucket"] == "bkt" and uploaded["key"].endswith("/model.tar.gz")
++    assert "driftguard_contract.json" in uploaded["names"] and all("/" not in n for n in uploaded["names"])
++    reg.ensure_group.assert_called_once()
++    assert reg.register.call_args.kwargs["inference_image"] == "img:1"
++
++
++def test_register_adapter_rejects_incomplete_folder(tmp_path):
++    with pytest.raises(AdapterError, match="driftguard_contract.json"):
++        register_adapter(str(_adapter(tmp_path / "a", skip=("driftguard_contract.json",))), "s3://b/p", "img", mock.MagicMock(), mock.MagicMock())
++    with pytest.raises(AdapterError, match="inference-image"):
++        register_adapter(str(_adapter(tmp_path / "b")), "s3://b/p", "", mock.MagicMock(), mock.MagicMock())
++
++
++def test_register_adapter_rejects_zip_slip(tmp_path):
++    zp = tmp_path / "bad.zip"
++    with zipfile.ZipFile(zp, "w") as z:
++        z.writestr("../evil.txt", "x")
++    with pytest.raises(AdapterError, match="unsafe"):
++        register_adapter(str(zp), "s3://b/p", "img", mock.MagicMock(), mock.MagicMock())
++
++
++def test_already_deployed_uses_tags():
++    sm = mock.MagicMock()
++    sm.list_tags.return_value = {"Tags": [{"Key": "deployed_to", "Value": "ep"}]}
++    assert deploy.already_deployed(sm, "arn", "ep") and not deploy.already_deployed(sm, "arn", "other")
++    sm.list_tags.side_effect = Exception("denied")
++    assert deploy.already_deployed(sm, "arn", "ep") is False
++
++
++def test_deploy_refuses_package_from_another_group():
++    sm = mock.MagicMock()
++    sm.describe_model_package.return_value = {"ModelApprovalStatus": "Approved", "ModelPackageGroupName": "someone-elses"}
++    with pytest.raises(deploy.DeployError, match="group"):
++        deploy.deploy("arn", "ep", "role", {"model_package_group": "driftguard-interpreter", "deploy": {}}, [], sm, mock.MagicMock())

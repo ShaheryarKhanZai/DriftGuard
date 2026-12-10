@@ -57,9 +57,41 @@ def build_llm_input(dataset_type: str, validation: Dict[str, Any], drift: Dict[s
         "metadata": _strip_long(drift.get("metadata", {})),
     }
 
+def llm_available() -> bool:
+    """Whether a remote interpreter or a local adapter is configured."""
+    try:
+        mod = import_script(LLM_MODULE, "llm")
+    except IntegrationError:
+        return False
 
+    if mod.remote_configured():
+        return True
+
+    folder = mod.adapter_dir()
+    return folder.is_dir() and any(
+        (folder / name).is_file()
+        for name in (
+            "adapter_model.safetensors",
+            "adapter_model.bin",
+            "driftguard_contract.json",
+            "model_config.json",
+        )
+    )
 def run_llm(llm_input: Dict[str, Any], settings: Settings) -> Dict[str, Any]:
     """Returns {status, message, interpretation}. status: ok | unavailable | invalid_response | failed."""
+    if not llm_available():
+        if settings.enable_mock_results:
+            from services.mock_data import mock_llm
+            return {
+                "status": "ok",
+                "message": "MOCK interpretation (ENABLE_MOCK_RESULTS=true)",
+                "interpretation": mock_llm(),
+            }
+        return {
+            "status": "unavailable",
+            "message": "No interpreter model is configured.",
+            "interpretation": None,
+        }
     try:
         mod = import_script(LLM_MODULE, "llm")
     except IntegrationError as e:

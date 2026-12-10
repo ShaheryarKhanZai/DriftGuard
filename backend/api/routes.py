@@ -14,7 +14,7 @@ from config import get_settings
 from schemas.schemas import DatasetType, JobCreated, JobStatus
 from services import feedback_service, pipeline, telemetry
 from services.drift_service import DRIFT_MODULES
-from services.llm_service import LLM_MODULE
+from services.llm_service import llm_available
 from services.validation_service import DATASET_TYPES, TYPE_IDS
 from services.zip_service import UploadTooLarge, save_upload
 
@@ -51,7 +51,7 @@ def health():
         "mock_enabled": s.enable_mock_results,
         "limits": {"max_upload_mb": s.max_upload_mb, "max_extracted_mb": s.max_extracted_mb},
         "drift_scripts": {t: _available(m) for t, m in DRIFT_MODULES.items()},
-        "llm_script": _available(LLM_MODULE),
+        "llm_script": llm_available(),
     }
 
 
