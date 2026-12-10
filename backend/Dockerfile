@@ -1,5 +1,5 @@
 # DriftGuard API. Build context: backend/
-FROM python:3.12-slim AS base
+FROM python:3.13-slim AS base
 
 ARG APP_VERSION=dev
 ARG INSTALL_EXTRAS=false
