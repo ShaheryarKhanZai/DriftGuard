@@ -13,7 +13,9 @@ from services import llm_service
 def di(monkeypatch):
     """The real module (conftest hides it from the other tests)."""
     monkeypatch.delitem(sys.modules, "models.llms.drift_interpreter", raising=False)
-    return importlib.import_module("models.llms.drift_interpreter")     # the same object llm_service imports by name
+    mod = importlib.import_module("models.llms.drift_interpreter")
+    monkeypatch.setitem(sys.modules, "models.llms.drift_interpreter", mod)  # exactly what llm_service imports by name
+    return mod
 
 
 def _feat(name, score, flagged=True, **kw):

@@ -11,7 +11,7 @@ from typing import Any, Dict, Optional
 
 from config import get_settings
 from services.drift_service import IntegrationError, publish_plots, run_drift
-from services import feedback_service, telemetry
+from services import feedback_service, telemetry, upload_store
 from services.llm_service import build_llm_input, run_llm
 from services.validation_service import check_compatibility, validate_dataset
 from services.zip_service import ZipError, cleanup, safe_extract
@@ -99,10 +99,22 @@ def _set(job_id: str, **kw) -> None:
         _JOBS[job_id].update(kw)
 
 
+def _store_inputs(job_id: str, dataset_type: str, sources: Dict[str, str], s) -> None:
+    with _LOCK:
+        meta = copy.deepcopy(_JOBS.get(job_id, {}).get("files", {}))
+    res = upload_store.store_job_inputs(job_id, dataset_type, sources, meta, s)
+    telemetry.emit("inputs_stored", job_id=job_id, dataset_type=dataset_type, **{k: v for k, v in res.items() if k != "location"})
+
+
 def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str]) -> None:
     s = get_settings()
     work = Path(workdir)
     started = time.time()
+    # Copy the original uploads to S3 in parallel with the analysis; joined before the temp folder is deleted.
+    uploader = None
+    if upload_store.enabled(s):
+        uploader = threading.Thread(target=_store_inputs, args=(job_id, dataset_type, sources, s), daemon=True, name=f"store-{job_id}")
+        uploader.start()
     try:
         # 1. extract
         _stage(job_id, "extract", "running")
@@ -173,6 +185,8 @@ def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str
         cur = get_job(job_id).get("stage") or "unknown"
         _fail(job_id, cur, "unexpected_error", f"{type(e).__name__}: {e}")
     finally:
+        if uploader is not None:
+            uploader.join(timeout=900)
         cleanup(work)
 
 

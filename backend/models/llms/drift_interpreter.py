@@ -391,7 +391,7 @@ def check_setup() -> List[str]:
     folder = adapter_dir()
     out.append(f"mode: local, adapter folder {folder}")
     if not folder.is_dir():
-        return out + [f"PROBLEM no adapter there. Run: python -m models.llms.drift_interpreter --install-adapter adapter.zip"]
+        return out + ["PROBLEM no adapter there. Run: python -m models.llms.drift_interpreter --install-adapter adapter.zip"]
     missing = [f for f in ADAPTER_FILES if not (folder / f).is_file()]
     if missing:
         return out + [f"PROBLEM adapter folder is missing {missing}"]

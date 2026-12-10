@@ -27,6 +27,8 @@ class Settings:
         self.feedback_dir = Path(os.getenv("FEEDBACK_DIR", str(BASE_DIR / "feedback")))
         self.feedback_s3_uri = os.getenv("FEEDBACK_S3_URI") or None   # e.g. s3://bucket/prefix
         self.collect_training_data = _bool("COLLECT_TRAINING_DATA", False)
+        # Copy of every uploaded ZIP / file set for audit and future training data. Off unless set. See services/upload_store.py.
+        self.uploads_s3_uri = os.getenv("UPLOADS_S3_URI") or None     # e.g. s3://bucket/uploads
         self.app_version = os.getenv("APP_VERSION", "dev")
 
     @property

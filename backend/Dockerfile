@@ -3,6 +3,7 @@ FROM python:3.12-slim AS base
 
 ARG APP_VERSION=dev
 ARG INSTALL_EXTRAS=false
+ARG INSTALL_LLM=false
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -20,8 +21,7 @@ RUN apt-get update \
 
 WORKDIR /app
 
-
-+COPY requirements.txt requirements-llm.txt ./
+COPY requirements.txt requirements-llm.txt ./
 
 # CPU-only torch keeps this fast and small. The drift models do not need a GPU.
 RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
@@ -29,7 +29,7 @@ RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
  && if [ "$INSTALL_EXTRAS" = "true" ]; then \
       pip install transformers torchvision soundfile librosa vaderSentiment langdetect jsonschema tqdm; \
     fi \
-&& if [ "$INSTALL_LLM" = "true" ]; then pip install -r requirements-llm.txt; fi \
+ && if [ "$INSTALL_LLM" = "true" ]; then pip install -r requirements-llm.txt; fi \
  && python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"
 
 COPY . .
