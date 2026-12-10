@@ -1,0 +1,6 @@
+# Inference image only (serving/Dockerfile). Qwen3.5 needs transformers >= 5; training (requirements-train.txt) stays on 4.x.
+-r requirements.txt
+torch>=2.3
+transformers>=5.0
+peft>=0.17
+accelerate>=1.0

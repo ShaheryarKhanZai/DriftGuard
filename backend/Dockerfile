@@ -20,16 +20,16 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY requirements.txt ./
-COPY requirements-llm.txt ./
+
++COPY requirements.txt requirements-llm.txt ./
 
 # CPU-only torch keeps this fast and small. The drift models do not need a GPU.
 RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
  && pip install -r requirements.txt \
- && pip install -r requirements-llm.txt \
  && if [ "$INSTALL_EXTRAS" = "true" ]; then \
       pip install transformers torchvision soundfile librosa vaderSentiment langdetect jsonschema tqdm; \
     fi \
+&& if [ "$INSTALL_LLM" = "true" ]; then pip install -r requirements-llm.txt; fi \
  && python -m pip install --no-cache-dir --upgrade "setuptools>=78.1.1"
 
 COPY . .

@@ -1,5 +1,10 @@
-# Roll a registered model out to the SageMaker endpoint. The "model-approval" GitHub environment must have required
-# reviewers: approving the job is the human decision that moves the model package from PendingManualApproval to Approved.
+# Roll a registered model out to the SageMaker endpoint (canary, alarm rollback, golden smoke test).
+#
+# Two ways in:
+#  - manual / CT pipeline (already_approved=false): the "model-approval-<env>" GitHub environment must have required reviewers.
+#    Approving the job is the human decision; the job then marks the package Approved.
+#  - automatic (already_approved=true, from cd-model-auto.yml): someone already approved the package in the SageMaker Model
+#    Registry, an EventBridge rule sent that here, and the job deploys it without a second approval.
 name: CD model
 
 on:
@@ -7,6 +12,7 @@ on:
     inputs:
       environment: { type: string, required: true }
       package_arn: { type: string, required: true }
+      already_approved: { type: boolean, required: false, default: false }
   workflow_dispatch:
     inputs:
       environment: { type: choice, options: [production, staging], default: production }
@@ -19,12 +25,20 @@ permissions:
 jobs:
   approve-and-deploy:
     runs-on: ubuntu-latest
-    environment: model-approval-${{ inputs.environment }}
+    environment: ${{ inputs.already_approved && format('model-deploy-{0}', inputs.environment) || format('model-approval-{0}', inputs.environment) }}
     timeout-minutes: 180
     concurrency:
       group: model-deploy-${{ inputs.environment }}
       cancel-in-progress: false
+    env:
+      PACKAGE_ARN: ${{ inputs.package_arn }}
+      DEPLOY_ENV: ${{ inputs.environment }}
+      ALREADY_APPROVED: ${{ inputs.already_approved }}
     steps:
+      - name: Check the inputs
+        run: |
+          [[ "$DEPLOY_ENV" =~ ^(production|staging)$ ]] || { echo "::error::bad environment"; exit 1; }
+          [[ "$PACKAGE_ARN" =~ ^arn:aws:sagemaker:[a-z0-9-]+:[0-9]{12}:model-package/[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad package ARN"; exit 1; }
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12", cache: pip, cache-dependency-path: "mlops/requirements*.txt" }
@@ -33,21 +47,22 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - name: Show what is being approved
+      - name: Show what is being deployed
         run: |
-          aws sagemaker describe-model-package --model-package-name "${{ inputs.package_arn }}" \
+          aws sagemaker describe-model-package --model-package-name "$PACKAGE_ARN" \
             --query '{status:ModelApprovalStatus,created:CreationTime,metadata:CustomerMetadataProperties}' --output json | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Approve and deploy with canary and automatic rollback
+      - name: Deploy with canary and automatic rollback
         working-directory: mlops
         run: |
+          flag="--approve"; [ "$ALREADY_APPROVED" = "true" ] && flag="--skip-if-deployed"
           python -m driftguard_mlops.deploy \
-            --package-arn "${{ inputs.package_arn }}" \
+            --package-arn "$PACKAGE_ARN" \
             --endpoint "${{ vars.INTERPRETER_ENDPOINT }}" \
             --role-arn "${{ vars.SAGEMAKER_ROLE_ARN }}" \
             --alarms "${{ vars.ROLLBACK_ALARMS }}" \
-            --approve
+            $flag
       - name: Mark the package Rejected if the rollout failed
         if: failure()
         run: |
-          aws sagemaker update-model-package --model-package-arn "${{ inputs.package_arn }}" --model-approval-status Rejected \
+          aws sagemaker update-model-package --model-package-arn "$PACKAGE_ARN" --model-approval-status Rejected \
             --approval-description "rollout failed in ${{ github.run_id }}" || true

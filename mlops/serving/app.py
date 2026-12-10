@@ -1,6 +1,6 @@
 """SageMaker-compatible inference server for the interpreter (GET /ping, POST /invocations on port 8080).
 
-Loads base model + LoRA adapter from /opt/ml/model. Never returns an interpretation that fails the output contract
+Loads base model + LoRA adapter from /opt/ml/model with the prompt settings it was trained with (runtime.py). Never returns an interpretation that fails the output contract
 or contradicts the numeric input; it returns an error instead and the app shows that error.
 """
 import os

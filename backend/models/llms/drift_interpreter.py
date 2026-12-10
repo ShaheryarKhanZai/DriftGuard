@@ -17,6 +17,12 @@ Two ways to run the model (first match wins):
              The base model is downloaded from the Hugging Face Hub on first use unless INTERPRETER_BASE_MODEL points to a
              local copy. Needs ``pip install -r requirements-llm.txt``.
 
+Setup (from the backend folder):
+
+    pip install -r requirements-llm.txt
+    python -m models.llms.drift_interpreter --install-adapter adapter.zip      # validates and copies it into place
+    python -m models.llms.drift_interpreter --check                            # READY / NOT READY with the reason
+
 Command line (same input the app would build, without starting the API):
 
     python -m models.llms.drift_interpreter --type tabular --reference path/ref --production path/prod
@@ -31,6 +37,7 @@ Environment (all optional, read on every call):
   INTERPRETER_MAX_PROMPT_TOKENS      default 4096; flagged features are dropped from the tail until the prompt fits
   INTERPRETER_MATCH_TRAINING_VIEW    default true. Send the model the same shape of input it was trained on (see below)
   INTERPRETER_MAX_FEATURES           default 7 (the training inputs hold at most 7 feature rows)
+  INTERPRETER_ALLOW_UNTRAINED_MODALITIES  default false. Refuse data types missing from the contract's "modalities" list
   INTERPRETER_ENFORCE_CONSISTENCY    default true. Reject an answer whose severity / drift_detected differ from the detector
   INTERPRETER_ENDPOINT_NAME, INTERPRETER_URL, INTERPRETER_TIMEOUT_S   remote mode (see remote_client.py)
 
@@ -45,8 +52,10 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
 import threading
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -201,12 +210,20 @@ def _read_meta(folder: Path) -> Dict[str, Any]:
     if contract.is_file():
         c = json.loads(contract.read_text(encoding="utf-8"))
         return {"base_model": c["base_model"], "revision": c.get("base_model_revision"), "system_prompt": c.get("system_prompt") or FALLBACK_SYSTEM_PROMPT,
-                "template_kwargs": c.get("chat_template_kwargs", {"enable_thinking": False}), "eos_ids": c.get("eos_ids") or [], "source": CONTRACT_FILE}
+                "template_kwargs": c.get("chat_template_kwargs", {"enable_thinking": False}), "eos_ids": c.get("eos_ids") or [], "source": CONTRACT_FILE,
+                "modalities": [m for m in c.get("modalities") or [] if m and m != "unknown"] or None}
     cfg = folder / MODEL_CONFIG_FILE
     if cfg.is_file():
         c = json.loads(cfg.read_text(encoding="utf-8"))
-        return {"base_model": c["base_model_id"], "revision": None, "system_prompt": FALLBACK_SYSTEM_PROMPT, "template_kwargs": {}, "eos_ids": [], "source": MODEL_CONFIG_FILE}
+        return {"base_model": c["base_model_id"], "revision": None, "system_prompt": FALLBACK_SYSTEM_PROMPT, "template_kwargs": {}, "eos_ids": [], "source": MODEL_CONFIG_FILE, "modalities": None}
     raise RuntimeError(f"No {CONTRACT_FILE} or {MODEL_CONFIG_FILE} in {folder}. Copy the whole adapter folder from the training notebook output.")
+
+
+def check_modality(meta: Dict[str, Any], dataset_type: Optional[str]) -> None:
+    """The model must not interpret data types it was never trained on (set INTERPRETER_ALLOW_UNTRAINED_MODALITIES=true to override)."""
+    mods = meta.get("modalities")
+    if mods and dataset_type and dataset_type not in mods and not _env_bool("INTERPRETER_ALLOW_UNTRAINED_MODALITIES", False):
+        raise RuntimeError(f"The interpreter model was trained on {', '.join(mods)} only, not on '{dataset_type}'. No interpretation is given for this data type.")
 
 
 def _pick_device() -> str:
@@ -307,6 +324,7 @@ def _generate(bundle: Dict[str, Any], prompt: str) -> str:
 
 def _run_local(payload: Dict[str, Any]) -> Dict[str, Any]:
     bundle = load_model()
+    check_modality(bundle["meta"], payload.get("dataset_type"))
     raw = _generate(bundle, _fit_prompt(bundle, payload))
     parsed = extract_json(raw)
     if parsed is None:
@@ -323,6 +341,74 @@ def interpret_drift(input_data: Dict[str, Any]) -> Dict[str, Any]:
     else:
         parsed = _run_local(payload)
     return check_output(parsed, input_data)
+
+
+# --------------------------------------------------------------------------------------------- setup helpers
+ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "tokenizer_config.json", CONTRACT_FILE)
+
+
+def install_adapter(src: str, dest: Optional[Path] = None) -> Path:
+    """Put the notebook's adapter.zip (or an unzipped folder) where the app looks for it. Validates before replacing anything."""
+    dest = Path(dest) if dest else adapter_dir()
+    src_p = Path(src).expanduser()
+    if not src_p.exists():
+        raise RuntimeError(f"{src_p} does not exist")
+    tmp = dest.parent / f".{dest.name}.incoming"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        if src_p.is_dir():
+            shutil.copytree(src_p, tmp, dirs_exist_ok=True)
+        elif zipfile.is_zipfile(src_p):
+            with zipfile.ZipFile(src_p) as z:
+                for n in z.namelist():
+                    if n.startswith("/") or ".." in Path(n).parts:
+                        raise RuntimeError(f"unsafe path in zip: {n}")
+                z.extractall(tmp)
+        else:
+            raise RuntimeError("Give the adapter.zip from the training notebook, or its unzipped folder.")
+        kids = list(tmp.iterdir())
+        root = kids[0] if len(kids) == 1 and kids[0].is_dir() else tmp          # tolerate one wrapping folder
+        missing = [f for f in ADAPTER_FILES if not (root / f).is_file()]
+        if missing:
+            raise RuntimeError(f"The adapter is incomplete, missing: {missing}. Use the whole adapter.zip from the notebook output.")
+        _read_meta(root)                                                         # contract must parse
+        shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(str(root), str(dest))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    _BUNDLE.clear()                                                              # a running process reloads on the next job
+    return dest
+
+
+def check_setup() -> List[str]:
+    """Human-readable status lines. A line starting with 'PROBLEM' means the interpreter will not work as configured."""
+    from importlib import metadata, util
+    out: List[str] = []
+    if remote_configured():
+        out.append(f"mode: remote ({'SageMaker endpoint ' + _env('INTERPRETER_ENDPOINT_NAME') if _env('INTERPRETER_ENDPOINT_NAME') else _env('INTERPRETER_URL')})")
+        return out
+    folder = adapter_dir()
+    out.append(f"mode: local, adapter folder {folder}")
+    if not folder.is_dir():
+        return out + [f"PROBLEM no adapter there. Run: python -m models.llms.drift_interpreter --install-adapter adapter.zip"]
+    missing = [f for f in ADAPTER_FILES if not (folder / f).is_file()]
+    if missing:
+        return out + [f"PROBLEM adapter folder is missing {missing}"]
+    meta = _read_meta(folder)
+    out.append(f"adapter ok: base model {meta['base_model']}, trained on {', '.join(meta['modalities']) if meta['modalities'] else 'unknown data types'}")
+    versions = {}
+    for pkg in ("torch", "transformers", "peft", "accelerate"):
+        if util.find_spec(pkg) is None:
+            out.append(f"PROBLEM '{pkg}' is not installed. Run: pip install -r requirements-llm.txt")
+        else:
+            versions[pkg] = metadata.version(pkg)
+    if versions:
+        out.append("packages: " + ", ".join(f"{k} {v}" for k, v in versions.items()))
+    tv = versions.get("transformers")
+    if tv and "qwen3.5" in str(meta["base_model"]).lower() and int(tv.split(".")[0]) < 5:
+        out.append(f"PROBLEM transformers {tv} is too old for Qwen3.5 (needs >= 5). Run: pip install -r requirements-llm.txt")
+    return out
 
 
 # --------------------------------------------------------------------------------------------- command line
@@ -347,7 +433,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--production", help="folder with the production data")
     ap.add_argument("--input", help="JSON file: either the LLM input (has dataset_type) or a raw detect_drift() result")
     ap.add_argument("--save", help="write the interpretation JSON here")
+    ap.add_argument("--install-adapter", metavar="ZIP_OR_FOLDER", help="copy the notebook's adapter.zip into the folder the app reads, then exit")
+    ap.add_argument("--check", action="store_true", help="report whether the interpreter is ready (adapter files, packages, versions) without loading the model, then exit")
     a = ap.parse_args(argv)
+    if a.install_adapter:
+        try:
+            print(f"Adapter installed in {install_adapter(a.install_adapter)}")
+        except RuntimeError as e:
+            print(f"Install failed: {e}", file=sys.stderr)
+            return 1
+        a.check = True
+    if a.check:
+        lines = check_setup()
+        print("\n".join(lines))
+        bad = any(l.startswith("PROBLEM") for l in lines)
+        print("NOT READY" if bad else "READY")
+        return 1 if bad else 0
     sys.path.insert(0, str(HERE.parents[1]))          # make `config`, `services`, ... importable when run with -m from anywhere
     if a.reference or a.production:
         if not (a.reference and a.production and a.type):

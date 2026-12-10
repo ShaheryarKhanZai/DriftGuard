@@ -1,0 +1,44 @@
+# Put an adapter trained in the Kaggle notebook into the SageMaker Model Registry as PendingManualApproval.
+# Upload adapter.zip (from the notebook output) to S3 first, e.g. aws s3 cp adapter.zip s3://<ml-bucket>/ct/uploads/adapter.zip
+# Approving the new package in the registry then deploys it automatically (cd-model-auto.yml).
+name: Register notebook model
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment: { type: choice, options: [production, staging], default: production }
+      adapter_s3_uri: { description: "s3://.../adapter.zip", required: true }
+      metrics_json: { description: "Optional: s3:// or empty. Evaluation numbers to store with the package", required: false }
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  register:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ADAPTER_URI: ${{ inputs.adapter_s3_uri }}
+      METRICS_URI: ${{ inputs.metrics_json }}
+    steps:
+      - name: Check the inputs
+        run: '[[ "$ADAPTER_URI" =~ ^s3://[a-z0-9.-]+/[A-Za-z0-9._/-]+\.zip$ ]] || { echo "::error::adapter_s3_uri must be s3://bucket/key.zip"; exit 1; }'
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r mlops/requirements.txt
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Register
+        working-directory: mlops
+        run: |
+          tag=$(aws ecr describe-images --repository-name driftguard/serving --query 'sort_by(imageDetails,&imagePushedAt)[-1].imageTags[0]' --output text)
+          [ "$tag" != "None" ] || { echo "::error::No serving image in ECR yet. Run the CD pipeline workflow first."; exit 1; }
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com"
+          args=()
+          if [ -n "$METRICS_URI" ]; then aws s3 cp "$METRICS_URI" /tmp/metrics.json --only-show-errors; args+=(--metrics-json /tmp/metrics.json); fi
+          python -m driftguard_mlops.cli register-adapter --adapter "$ADAPTER_URI" --s3-prefix "s3://${{ vars.ML_BUCKET }}/ct/adapters" \
+            --inference-image "$registry/driftguard/serving:$tag" --git-sha "${{ github.sha }}" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

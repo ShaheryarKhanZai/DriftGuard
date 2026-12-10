@@ -1,0 +1,19 @@
+# Starts when a model package is set to Approved in the SageMaker Model Registry (EventBridge -> repository_dispatch,
+# see infra/terraform/sagemaker.tf). Approving in the registry IS the human decision, so no second approval here.
+name: CD model (auto, on registry approval)
+
+on:
+  repository_dispatch:
+    types: [model-approved]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    uses: ./.github/workflows/cd-model.yml
+    with:
+      environment: ${{ github.event.client_payload.environment }}
+      package_arn: ${{ github.event.client_payload.package_arn }}
+      already_approved: true
