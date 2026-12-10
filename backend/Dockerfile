@@ -25,6 +25,7 @@ COPY requirements.txt ./
 # CPU-only torch keeps this fast and small. The drift models do not need a GPU.
 RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
  && pip install -r requirements.txt \
+ && pip install -r requirements-llm.txt \
  && if [ "$INSTALL_EXTRAS" = "true" ]; then \
       pip install transformers torchvision soundfile librosa vaderSentiment langdetect jsonschema tqdm; \
     fi \
