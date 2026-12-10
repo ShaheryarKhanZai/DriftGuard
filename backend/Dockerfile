@@ -21,6 +21,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt ./
+COPY requirements-llm.txt ./
 
 # CPU-only torch keeps this fast and small. The drift models do not need a GPU.
 RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.1" \
