@@ -1,0 +1,33 @@
+{
+  "base_model": "Qwen/Qwen3.5-0.8B",
+  "base_model_revision": null,
+  "method": "lora",
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "add_generation_prompt": true,
+  "eos_text": "<|im_end|>",
+  "eos_ids": [
+    248046
+  ],
+  "max_seq_len": 2048,
+  "max_new_tokens": 640,
+  "system_prompt": "You interpret data drift detection results. You receive JSON with numeric drift results and metadata. Reply with ONE JSON object and nothing else, with keys: overall_conclusion (string), drift_assessment {drift_detected (bool), severity (string), confidence (string)}, findings (list), possible_causes (list), recommendations (list), limitations (list). Use only numbers and feature names that appear in the input. Never invent values. Keep the severity and the drift_detected flag consistent with the input. State uncertainty in limitations.",
+  "n_system_prompts": 1,
+  "required_output_keys": [
+    "drift_assessment",
+    "findings",
+    "limitations",
+    "overall_conclusion",
+    "possible_causes",
+    "recommendations"
+  ],
+  "input_format": "compact text summary ([DATASETS] ... [NOT EVALUATED] ...) exactly as in the training user turns",
+  "output_format": "single JSON object, compact separators",
+  "dataset_sha256": "74229263e4cafd3b00fb74e9db47e2231ceec10a5cb47fdfa5efb119c5434f04",
+  "modalities": [
+    "unknown"
+  ],
+  "transformers": "5.20.2",
+  "peft": "0.21.2"
+}

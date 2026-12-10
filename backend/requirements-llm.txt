@@ -1,0 +1,6 @@
+# Only for running the interpreter LLM inside the API process (local mode). Remote mode (SageMaker / HTTP) does not need it.
+# torch is already in requirements.txt. Qwen3.5 needs transformers >= 5, while mlops/requirements-train.txt pins < 5:
+# keep the two in separate environments.
+transformers>=5.0
+peft>=0.17
+
