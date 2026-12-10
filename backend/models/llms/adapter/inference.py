@@ -3,7 +3,10 @@
     bundle = load("path/to/adapter")                       # base model from the Hub + this LoRA adapter, merged for speed
     result = interpret(bundle, prompt_text)                # prompt_text = the compact summary, same format as training
 """
-import json, re, torch
+
+import json
+import re
+import torch
 from pathlib import Path
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
