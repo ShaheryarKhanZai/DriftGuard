@@ -133,7 +133,7 @@ jobs:
       - uses: hadolint/hadolint-action@v3.1.0
         with: { dockerfile: frontend/Dockerfile, failure-threshold: error }
       - name: Build backend image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: backend
           load: true
@@ -141,7 +141,7 @@ jobs:
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
       - name: Build frontend image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: frontend
           load: true

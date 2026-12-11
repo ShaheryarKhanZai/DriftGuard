@@ -97,7 +97,7 @@ jobs:
 
       - name: Build and push backend
         if: steps.exists.outputs.backend == 'false'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: backend
           push: true
@@ -109,7 +109,7 @@ jobs:
 
       - name: Build and push frontend
         if: steps.exists.outputs.frontend == 'false'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: frontend
           push: true
