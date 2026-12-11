@@ -23,7 +23,7 @@ jobs:
       SHA: ${{ inputs.sha }}
       CLUSTER: ${{ vars.ECS_CLUSTER }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { ref: "${{ inputs.sha }}" }
       - uses: aws-actions/configure-aws-credentials@v4
         with:

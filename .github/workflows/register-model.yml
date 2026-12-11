@@ -24,7 +24,7 @@ jobs:
     steps:
       - name: Check the inputs
         run: '[[ "$ADAPTER_URI" =~ ^s3://[a-z0-9.-]+/[A-Za-z0-9._/-]+\.zip$ ]] || { echo "::error::adapter_s3_uri must be s3://bucket/key.zip"; exit 1; }'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: pip install -r mlops/requirements.txt
