@@ -106,6 +106,7 @@ jobs:
           build-args: |
             APP_VERSION=${{ needs.prepare.outputs.sha }}
             INSTALL_LLM=true
+            INSTALL_EXTRAS=true
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
           provenance: false
