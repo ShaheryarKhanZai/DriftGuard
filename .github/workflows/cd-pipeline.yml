@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   images:
+    if: vars.AWS_ENABLED == 'true'   # set by scripts/configure_github.sh once AWS exists
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 90

@@ -13,6 +13,9 @@ get() { echo "$OUT" | jq -r ".$1.value"; }
 gh api -X PUT "repos/$REPO/environments/$ENV_NAME" >/dev/null     # create the environment if needed
 set_var() { gh variable set "$1" --env "$ENV_NAME" --repo "$REPO" --body "$2"; echo "set $1"; }
 
+# Repository-level switch: the CD and monitor workflows skip themselves until this exists.
+gh variable set AWS_ENABLED --repo "$REPO" --body true && echo "set AWS_ENABLED (repository)"
+
 set_var AWS_ROLE_ARN        "$(get github_deploy_role_arn)"
 set_var AWS_REGION          "${AWS_REGION:-$(aws configure get region || echo us-east-1)}"
 set_var ECS_CLUSTER         "$(get ecs_cluster)"

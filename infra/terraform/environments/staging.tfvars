@@ -10,6 +10,9 @@ single_nat_gateway          = true
 collect_training_data       = false
 # certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
 # alert_email              = "you@example.com"
-store_uploads            = true  # keeps raw uploaded datasets in S3 for uploads_retention_days. Tell your users.
-uploads_retention_days   = 90
-auto_deploy_on_approval  = false # true once github_dispatch_token is set (pass it with -var or TF_VAR_github_dispatch_token)
+
+# Keep a copy of every uploaded ZIP / file set in S3 (raw user data, see docs/SECURITY.md) and delete it after N days.
+store_uploads          = true
+uploads_retention_days = 90
+# Set true once github_dispatch_token is passed (TF_VAR_github_dispatch_token). See docs/MLOPS.md.
+auto_deploy_on_approval = false

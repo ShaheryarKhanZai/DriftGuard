@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # AWS_ENABLED is a repository variable that scripts/configure_github.sh sets; until then nothing is deployed and nothing fails.
+    if: vars.AWS_ENABLED == 'true' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.s.outputs.sha }}
