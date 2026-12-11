@@ -105,7 +105,7 @@ variable "alert_email" {
 }
 variable "create_terraform_role" {
   type        = bool
-  default     = false
+  default     = true
   description = "Create a broad IAM role that the infra workflow can assume (needs approval in the infra-<env> GitHub environment). Leave false to run Terraform from a laptop."
 }
 

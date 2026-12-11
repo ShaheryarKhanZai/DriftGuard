@@ -1,6 +1,6 @@
 environment                 = "production"
 aws_region                  = "us-east-1"
-github_repo                 = "YOUR_ORG/driftguard"
+github_repo                 = "ShaheryarKhanZai/DriftGuard"
 create_ecr                  = false # uses the repositories created by staging (same image digest is promoted)
 create_github_oidc_provider = false
 backend_cpu                 = 4096

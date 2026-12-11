@@ -1,6 +1,6 @@
 environment                 = "staging"
 aws_region                  = "us-east-1"
-github_repo                 = "YOUR_ORG/driftguard"
+github_repo                 = "ShaheryarKhanZai/DriftGuard"
 create_ecr                  = true # staging owns the ECR repositories
 create_github_oidc_provider = true # once per AWS account
 backend_cpu                 = 2048
