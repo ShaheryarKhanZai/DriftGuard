@@ -3,7 +3,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.60"
+      version = "~> 6.75"
     }
   }
   # Partial configuration. Supply the rest with: terraform init -backend-config=backend.hcl
