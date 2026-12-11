@@ -33,7 +33,7 @@ jobs:
         id: ecr
       - uses: docker/setup-buildx-action@v3
       - name: Build and push training image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: mlops
           push: true
@@ -42,7 +42,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=mlops
           provenance: false
       - name: Build and push serving image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: mlops
           file: mlops/serving/Dockerfile
