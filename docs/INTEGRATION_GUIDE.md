@@ -220,6 +220,43 @@ def interpret_drift(input_data: dict) -> dict:
 Environment: `INTERPRETER_ENDPOINT_NAME` (SageMaker, uses the task role) or `INTERPRETER_URL`, plus `INTERPRETER_TIMEOUT_S`.
 Any failure raises `RuntimeError`; the report then shows `failed` with the message and no interpretation.
 
+## 4c. Local fine-tuned interpreter (`drift_interpreter.py`)
+
+`backend/models/llms/drift_interpreter.py` is the `interpret_drift` module the app imports. It runs in one of two modes:
+
+1. **Remote**, if `INTERPRETER_ENDPOINT_NAME` or `INTERPRETER_URL` is set (uses `remote_client.py`).
+2. **Local**, otherwise: loads the base model plus the LoRA adapter from `INTERPRETER_ADAPTER_DIR` (default `backend/models/llms/adapter/`).
+
+Local setup:
+
+```bash
+cd backend
+pip install -r requirements-llm.txt                                        # backend/requirements-llm.txt: transformers>=5, peft, accelerate (torch is in requirements.txt)
+python -m models.llms.drift_interpreter --install-adapter adapter.zip      # validates adapter.zip and copies it to models/llms/adapter/
+python -m models.llms.drift_interpreter --check                            # prints READY, or NOT READY with the reason
+uvicorn main:app --reload                                                  # GET /api/health now shows "llm_script": true
+```
+(`make install-llm` and `make install-adapter ZIP=adapter.zip` do the same from the repo root. For Docker: `docker build --build-arg INSTALL_LLM=true`.)
+
+The adapter folder must contain `adapter_model.safetensors`, `adapter_config.json`, the tokenizer files and `driftguard_contract.json`.
+The system prompt, chat-template flags and stop tokens are read from that contract, so inference matches training.
+The base model is downloaded from the Hugging Face Hub on first use (set `INTERPRETER_BASE_MODEL` to a local folder for offline use).
+The model refuses data types that are not in the contract's `modalities` (the current dataset has no time series), instead of inventing an interpretation.
+The first job pays the model load time. On CPU a job takes minutes, on a GPU seconds.
+
+What the module does to the input (only when `INTERPRETER_MATCH_TRAINING_VIEW=true`, the default): it keeps the flagged feature rows only
+(highest score first, at most `INTERPRETER_MAX_FEATURES`=7, `features_truncated=true`) and drops `drift_type_methods`, `inference_details`
+and `experiment_id` from `metadata`, because the training inputs looked like that. `overall`, `metrics`, `warnings` and `total_features`
+are never changed. After generation it rejects an answer that is not valid JSON, is cut off, lacks a required field, or contradicts the
+detector's `severity` / `drift_detected`. The app then shows the reason and no interpretation.
+
+Run it without the API:
+
+```bash
+python -m models.llms.drift_interpreter --type tabular --reference ref_dir --production prod_dir
+python -m models.llms.drift_interpreter --input llm_input.json --save interpretation.json
+```
+
 ## 5. API summary
 
 | Method | Path | Notes |

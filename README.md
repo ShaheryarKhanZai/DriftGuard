@@ -67,6 +67,8 @@ Environment variables, see `backend/.env.example` for the full list.
 | `COLLECT_TRAINING_DATA` | `false` | Store numeric summaries and model output for training. Opt-in |
 | `FEEDBACK_DIR` / `FEEDBACK_S3_URI` | local dir / empty | Where feedback is written |
 | `INTERPRETER_ENDPOINT_NAME` / `INTERPRETER_URL` | empty | Remote interpreter (SageMaker or HTTP) |
+| `UPLOADS_S3_URI` | empty | Copy uploaded inputs to S3 (raw data; see docs/SECURITY.md) |
+| `INTERPRETER_ADAPTER_DIR` | `models/llms/adapter` | Local interpreter: LoRA adapter folder from the training notebook (see INTEGRATION_GUIDE 4c) |
 | `APP_VERSION` | `dev` | Shown by `/api/health`, set to the git sha in CI |
 
 Frontend: `VITE_API_BASE_URL` (empty in development).

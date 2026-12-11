@@ -31,6 +31,14 @@ data "aws_iam_policy_document" "backend_task" {
     resources = ["${aws_s3_bucket.ml.arn}/app/*"]
   }
   dynamic "statement" {
+    for_each = var.store_uploads ? [1] : []
+    content {
+      sid       = "StoreUploadedInputs"
+      actions   = ["s3:PutObject", "s3:AbortMultipartUpload"]
+      resources = ["${aws_s3_bucket.ml.arn}/uploads/*"]
+    }
+  }
+  dynamic "statement" {
     for_each = var.interpreter_endpoint_name == "" ? [] : [1]
     content {
       sid       = "CallInterpreterEndpoint"

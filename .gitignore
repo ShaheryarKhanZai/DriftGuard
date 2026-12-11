@@ -21,6 +21,7 @@ infra/terraform/*.hcl
 mlops/work/
 mlops/registry/
 backend/feedback/
+backend/models/llms/adapter/
 *.egg-info/
 .ruff_cache/
 .DS_Store

@@ -102,6 +102,29 @@ These measure whether the interpreter **stays faithful to the numbers**. They do
 
 A model that passes is registered as `PendingManualApproval` with its metrics, gate report, base model, hyperparameters and git sha. SNS tells you (EventBridge rule). Approving happens in the `cd-model.yml` job: it is bound to the GitHub environment `model-approval-<env>`, which has required reviewers. Approving the job marks the package `Approved` and starts the rollout.
 
+### Automatic rollout when a package is approved
+
+Besides the GitHub-environment approval above, you can approve **in the registry** (SageMaker Studio, console, or
+`aws sagemaker update-model-package --model-package-arn <arn> --model-approval-status Approved`). With `auto_deploy_on_approval = true` in
+Terraform, an EventBridge rule sends `repository_dispatch` (`model-approved`) to GitHub, and `cd-model-auto.yml` runs the same rollout below
+without a second approval. Setup:
+
+1. Create a fine-grained GitHub token with **Contents: write** on this repo only.
+2. `terraform apply -var-file=environments/<env>.tfvars -var auto_deploy_on_approval=true -var github_dispatch_token=...` (or `TF_VAR_github_dispatch_token`).
+3. Create the GitHub environment `model-deploy-<env>` (no reviewers needed; approval already happened in the registry).
+
+The deploy is idempotent: a package already on the endpoint (tag `deployed_to`) is skipped, so duplicate events and the manual path do not deploy twice.
+Only packages of the interpreter's model group are accepted. Anyone who can approve a package in the registry can now put a model into production: restrict
+`sagemaker:UpdateModelPackage` accordingly.
+
+### Models trained in the Kaggle notebook
+
+1. Upload the notebook's `adapter.zip` to S3 (`aws s3 cp adapter.zip s3://<ml-bucket>/ct/uploads/adapter.zip`).
+2. Run the **Register notebook model** workflow with that URI. It checks the adapter (needs `driftguard_contract.json`), packs `model.tar.gz`, and registers a
+   `PendingManualApproval` package with the serving image. Locally: `python -m driftguard_mlops.cli register-adapter --adapter adapter.zip --s3-prefix s3://<bucket>/ct/adapters --inference-image <ecr>/driftguard/serving:<tag>`.
+3. Approve the package. The rollout above starts. The serving container reads the system prompt, chat-template flags, stop tokens and trained data types from the contract,
+   so it prompts the model exactly as in training, and it refuses data types the model was not trained on (currently: no time series).
+
 ## Rollout
 
 1. New model, endpoint config and (for an existing endpoint) a **canary**: 10% of capacity for 5 minutes (configurable).

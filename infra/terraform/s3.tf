@@ -52,6 +52,16 @@ resource "aws_s3_bucket_lifecycle_configuration" "ml" {
     }
   }
   rule {
+    id     = "expire-uploads"
+    status = "Enabled"
+    filter {
+      prefix = "uploads/"
+    }
+    expiration {
+      days = var.uploads_retention_days
+    }
+  }
+  rule {
     id     = "expire-pipeline-run-scratch"
     status = "Enabled"
     filter {

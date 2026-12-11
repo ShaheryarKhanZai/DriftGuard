@@ -7,7 +7,7 @@ Folders written by mlops/train.py only have `model_config.json`; those use the r
 """
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from .prompting import SYSTEM_PROMPT, compact
 

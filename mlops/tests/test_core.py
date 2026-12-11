@@ -27,6 +27,14 @@ def test_output_contract_matches_backend_schema():
     assert set(InterpreterOutput.model_fields["drift_assessment"].annotation.model_fields) == set(LLMInterpretation.model_fields["drift_assessment"].annotation.model_fields)
 
 
+def test_backend_interpreter_uses_the_training_prompt_format():
+    from models.llms import drift_interpreter as di
+    from driftguard_mlops.prompting import SYSTEM_PROMPT, compact
+    assert di.FALLBACK_SYSTEM_PROMPT == SYSTEM_PROMPT
+    sample = {"b": [1, {"z": 1, "a": "\u00e9"}], "a": None, "c": 1.5}
+    assert di.compact(sample) == compact(sample)
+
+
 def test_extract_json_handles_noise():
     assert extract_json('Sure! ```json\n{"a": {"b": "}"}}\n``` done') == {"a": {"b": "}"}}
     assert extract_json("no json here") is None

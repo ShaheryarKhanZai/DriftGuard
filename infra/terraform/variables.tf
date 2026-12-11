@@ -108,3 +108,25 @@ variable "create_terraform_role" {
   default     = false
   description = "Create a broad IAM role that the infra workflow can assume (needs approval in the infra-<env> GitHub environment). Leave false to run Terraform from a laptop."
 }
+
+variable "store_uploads" {
+  type        = bool
+  default     = true
+  description = "Keep a copy of every uploaded reference/production ZIP or file set in the ML bucket under uploads/. These are RAW user datasets: tell your users (docs/SECURITY.md)."
+}
+variable "uploads_retention_days" {
+  type        = number
+  default     = 90
+  description = "Delete stored uploads after this many days."
+}
+variable "auto_deploy_on_approval" {
+  type        = bool
+  default     = false
+  description = "When a model package of the interpreter group is set to Approved in the SageMaker Model Registry, start the rollout automatically (needs github_dispatch_token)."
+}
+variable "github_dispatch_token" {
+  type        = string
+  default     = ""
+  sensitive   = true
+  description = "GitHub fine-grained token with 'Contents: write' on var.github_repo. Only used to send the repository_dispatch event that starts cd-model-auto.yml."
+}

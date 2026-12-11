@@ -17,8 +17,9 @@ DriftGuard has **no authentication**. Anyone who can reach the URL can upload fi
 | Reports and job state | In memory only | Lost on restart |
 | Feedback (thumbs, comments, corrections) | Yes, when a user clicks | S3 `app/feedback/` |
 | Interpretation records (numeric summary + feature names + model output) | Only if `COLLECT_TRAINING_DATA=true` | S3 `app/interpretations/` |
+| **Uploaded reference / production files (ZIP or plain files), RAW data** | Only if `UPLOADS_S3_URI` is set (Terraform `store_uploads`, on by default) | S3 `uploads/<type>/<date>/<job_id>/`, deleted after `uploads_retention_days` (90) |
 
-Column or feature names can reveal business information. Collection is off by default, and should be turned on only with the data owners' agreement. Raw data is never written to S3 by the app.
+Column or feature names can reveal business information. Collection is off by default, and should be turned on only with the data owners' agreement. Uploaded files are copied to the private, encrypted ML bucket only when `UPLOADS_S3_URI` is set (`store_uploads = false` in Terraform turns it off). They are raw user data: tell users, keep the retention short, and restrict who can read `uploads/`. The copy is best effort and never changes a job's result. Nothing else (reports, extracted data) is written to S3.
 
 ## Controls in place
 

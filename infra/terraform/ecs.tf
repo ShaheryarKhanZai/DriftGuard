@@ -44,6 +44,7 @@ resource "aws_ecs_task_definition" "backend" {
       { name = "CORS_ORIGINS", value = local.public_url },
       { name = "MAX_UPLOAD_MB", value = tostring(var.max_upload_mb) },
       { name = "FEEDBACK_S3_URI", value = "s3://${aws_s3_bucket.ml.id}/app" },
+      { name = "UPLOADS_S3_URI", value = var.store_uploads ? "s3://${aws_s3_bucket.ml.id}/uploads" : "" },
       { name = "COLLECT_TRAINING_DATA", value = tostring(var.collect_training_data) },
       { name = "INTERPRETER_ENDPOINT_NAME", value = var.interpreter_endpoint_name },
       { name = "ENABLE_MOCK_RESULTS", value = "false" },

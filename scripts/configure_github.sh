@@ -25,5 +25,5 @@ set_var ROLLBACK_ALARMS     "$(echo "$OUT" | jq -r '.rollback_alarm_names.value 
 [ -n "$ENDPOINT" ] && set_var INTERPRETER_ENDPOINT "$ENDPOINT"
 
 # environments used by the workflows (reviewers are added in the GitHub UI, see docs/DEPLOY_AWS.md)
-for e in "model-approval-$ENV_NAME" "infra-$ENV_NAME"; do gh api -X PUT "repos/$REPO/environments/$e" >/dev/null; echo "ensured environment $e"; done
-echo "Done. Add required reviewers to: production, model-approval-production, infra-production."
+for e in "model-approval-$ENV_NAME" "model-deploy-$ENV_NAME" "infra-$ENV_NAME"; do gh api -X PUT "repos/$REPO/environments/$e" >/dev/null; echo "ensured environment $e"; done
+echo "Done. Add required reviewers to: production, model-approval-production, infra-production. Leave model-deploy-<env> WITHOUT reviewers (approval happens in the model registry)."

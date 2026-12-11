@@ -10,8 +10,14 @@ from services import llm_service
 
 
 @pytest.fixture
-def di(monkeypatch):
-    """The real module (conftest hides it from the other tests)."""
+def di(monkeypatch, tmp_path):
+    """The real module (conftest hides it from the other tests), with a fake adapter folder so the app treats the model as configured.
+    Tests must not depend on an adapter being committed in backend/models/llms/adapter."""
+    fake = tmp_path / "_fake_adapter"
+    fake.mkdir()
+    (fake / "adapter_model.safetensors").write_text("x")
+    (fake / "driftguard_contract.json").write_text(json.dumps({"base_model": "b/m"}))
+    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(fake))
     monkeypatch.delitem(sys.modules, "models.llms.drift_interpreter", raising=False)
     mod = importlib.import_module("models.llms.drift_interpreter")
     monkeypatch.setitem(sys.modules, "models.llms.drift_interpreter", mod)  # exactly what llm_service imports by name
@@ -134,10 +140,16 @@ def test_read_meta_missing_files_is_readable(di, tmp_path):
         di._read_meta(tmp_path)
 
 
-def test_no_adapter_means_clear_failed_status(di, monkeypatch, tmp_path):
+def test_no_adapter_means_unavailable_status(di, monkeypatch, tmp_path):
     monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(tmp_path / "nope"))
     r = llm_service.run_llm(_input(), Settings())
-    assert r["status"] == "failed" and r["interpretation"] is None and "No interpreter model configured" in r["message"]
+    assert r["status"] == "unavailable" and r["interpretation"] is None and "No interpreter model" in r["message"]
+
+
+def test_interpret_drift_without_adapter_explains_how_to_fix(di, monkeypatch, tmp_path):
+    monkeypatch.setenv("INTERPRETER_ADAPTER_DIR", str(tmp_path / "nope"))
+    with pytest.raises(RuntimeError, match="No interpreter model configured"):
+        di.interpret_drift(_input())
 
 
 # ---- output checks --------------------------------------------------------------------------------------------------

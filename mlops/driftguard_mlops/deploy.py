@@ -55,12 +55,24 @@ def smoke_test(runtime, endpoint: str, golden_path: str = GOLDEN) -> Dict[str, A
     return run_golden(golden, preds)
 
 
+def already_deployed(sm, package_arn: str, endpoint: str) -> bool:
+    """True if this package was already rolled out to this endpoint (events can arrive twice, and the manual path also fires one)."""
+    try:
+        tags = {t["Key"]: t["Value"] for t in sm.list_tags(ResourceArn=package_arn).get("Tags", [])}
+    except Exception:
+        return False
+    return tags.get("deployed_to") == endpoint
+
+
 def deploy(package_arn: str, endpoint: str, role_arn: str, cfg: Dict[str, Any], alarms: List[str], sm, runtime, golden_path: str = GOLDEN,
            env: Optional[Dict[str, str]] = None, poll_s: int = 30) -> Dict[str, Any]:
     d = cfg["deploy"]
     pkg = sm.describe_model_package(ModelPackageName=package_arn)
     if pkg.get("ModelApprovalStatus") != "Approved":
         raise DeployError(f"Model package is {pkg.get('ModelApprovalStatus')}, not Approved")
+    group = pkg.get("ModelPackageGroupName")
+    if group and cfg.get("model_package_group") and group != cfg["model_package_group"]:
+        raise DeployError(f"Model package belongs to group '{group}', expected '{cfg['model_package_group']}'")
     c = pkg["InferenceSpecification"]["Containers"][0]
     stamp = time.strftime("%Y%m%d%H%M%S")
     model_name = config_name = f"{endpoint}-{stamp}"
@@ -100,10 +112,14 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--package-arn", required=True); ap.add_argument("--endpoint", required=True); ap.add_argument("--role-arn", required=True)
     ap.add_argument("--region", default=None); ap.add_argument("--alarms", default=""); ap.add_argument("--approve", action="store_true", help="mark the package Approved first")
+    ap.add_argument("--skip-if-deployed", action="store_true", help="exit 0 without doing anything if this package is already on the endpoint")
     ap.add_argument("--config"); ap.add_argument("--base-model-env", default="")
     a = ap.parse_args(argv)
     sm = boto3.client("sagemaker", region_name=a.region)
     rt = boto3.client("sagemaker-runtime", region_name=a.region)
+    if a.skip_if_deployed and already_deployed(sm, a.package_arn, a.endpoint):
+        print(f"{a.package_arn} is already deployed to {a.endpoint}; nothing to do")
+        return 0
     if a.approve:
         sm.update_model_package(ModelPackageArn=a.package_arn, ModelApprovalStatus="Approved", ApprovalDescription="approved via deploy workflow")
     try:

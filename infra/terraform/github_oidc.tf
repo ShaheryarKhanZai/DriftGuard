@@ -29,6 +29,7 @@ data "aws_iam_policy_document" "gha_trust" {
       values = [
         "repo:${var.github_repo}:environment:${var.environment}",
         "repo:${var.github_repo}:environment:model-approval-${var.environment}",
+        "repo:${var.github_repo}:environment:model-deploy-${var.environment}",
       ]
     }
   }
@@ -69,7 +70,7 @@ data "aws_iam_policy_document" "gha_deploy" {
     actions = [
       "sagemaker:CreatePipeline", "sagemaker:UpdatePipeline", "sagemaker:DescribePipeline", "sagemaker:StartPipelineExecution",
       "sagemaker:DescribePipelineExecution", "sagemaker:ListPipelineExecutionSteps", "sagemaker:ListModelPackages", "sagemaker:DescribeModelPackage",
-      "sagemaker:UpdateModelPackage", "sagemaker:AddTags", "sagemaker:CreateModel", "sagemaker:CreateEndpointConfig", "sagemaker:CreateEndpoint",
+      "sagemaker:UpdateModelPackage", "sagemaker:AddTags", "sagemaker:ListTags", "sagemaker:CreateModel", "sagemaker:CreateEndpointConfig", "sagemaker:CreateEndpoint",
       "sagemaker:UpdateEndpoint", "sagemaker:DescribeEndpoint", "sagemaker:DescribeEndpointConfig", "sagemaker:InvokeEndpoint",
       "sagemaker:CreateModelPackageGroup", "sagemaker:DescribeModelPackageGroup",
     ]

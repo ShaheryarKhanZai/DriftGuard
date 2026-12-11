@@ -112,19 +112,27 @@ Skip this until the app works. The app runs fine without an interpreter and says
 4. Run the workflow **CD ml pipeline**. It builds the training and serving images and creates the SageMaker pipeline `driftguard-interpreter-ct`.
 5. Run the workflow **CT**. Watch the job summary: data validation, training, evaluation, gate result.
 6. If the model passes the gates it is registered and the job **waits for approval** in `model-approval-production`. Approve to roll it out. The first rollout creates the endpoint (this can take 10 to 20 minutes). Later ones use a canary.
-7. **Connect the app.** Create `backend/models/llms/drift_interpreter.py`:
-
-   ```python
-   from models.llms.remote_client import invoke_remote
-
-   def interpret_drift(input_data: dict) -> dict:
-       return invoke_remote(input_data)
-   ```
-
-   The task already has `INTERPRETER_ENDPOINT_NAME` and the IAM permission. Merge to `main`; the normal delivery path deploys it. Check `GET /api/health`: `llm_script` is `true`.
+7. **Connect the app.** Nothing to write: `backend/models/llms/drift_interpreter.py` is in the repo. The ECS task already has `INTERPRETER_ENDPOINT_NAME` and the IAM permission, so the app calls the SageMaker endpoint (remote mode). The local-model packages (`backend/requirements-llm.txt`) are **not** needed on AWS. After the endpoint exists, check `GET /api/health`: `llm_script` is `true`.
 8. From now on `monitor.yml` runs daily and can start `CT` by itself.
 
-Instead of training with this pipeline you can serve a model you trained elsewhere: register it in the model package group, then run **CD model** with its ARN. The serving container expects a LoRA adapter plus `model_config.json` (see `mlops/driftguard_mlops/train.py`).
+### Using the model trained in the Kaggle notebook (instead of the CT pipeline)
+
+1. Make sure the serving image exists in ECR (run **CD ml pipeline** once; it also needs the SageMaker quotas above only for training, not for this path).
+2. Upload `adapter.zip` from the notebook output: `aws s3 cp adapter.zip s3://<ML_BUCKET>/ct/uploads/adapter.zip`.
+3. Run the workflow **Register notebook model** (environment, `adapter_s3_uri`). It validates the adapter and registers a `PendingManualApproval` package.
+4. Approve the package. Either approve the **CD model** job in GitHub (`model-approval-<env>`), or approve it in the SageMaker Model Registry. With `auto_deploy_on_approval = true` (below), the registry approval starts the rollout by itself.
+5. The first rollout creates the endpoint (10 to 20 minutes, needs the `ml.g5.xlarge` endpoint quota). Later ones use a canary with automatic rollback.
+
+### Automatic rollout when a package is approved in the registry (optional)
+
+1. GitHub: create a fine-grained token limited to this repo with **Contents: Read and write**.
+2. `export TF_VAR_github_dispatch_token=<token>` and set `auto_deploy_on_approval = true` in the tfvars. Apply.
+3. Run `scripts/configure_github.sh` again (it ensures the environment `model-deploy-<env>`; do not add reviewers to it).
+4. Test: approve a package with `aws sagemaker update-model-package --model-package-arn <arn> --model-approval-status Approved` and watch **CD model (auto, on registry approval)** in the Actions tab.
+
+### Uploaded inputs in S3
+
+`store_uploads = true` (default) copies every uploaded ZIP or file set to `s3://<ML_BUCKET>/uploads/...` and deletes it after `uploads_retention_days` (90). These are raw user datasets: see `docs/SECURITY.md`. Set `store_uploads = false` to turn it off.
 
 ## 12. Verify
 
@@ -162,6 +170,9 @@ ECR repositories with images and S3 buckets with data must be emptied before Ter
 | Upload fails at about 1 minute | Idle timeout. `alb_idle_timeout` defaults to 300 s. Very large files need a direct-to-S3 upload design. |
 | Deploy waits forever on the backend | Health check path `/api/health` fails: read the task logs. The first start can take a minute (imports torch). |
 | Pipeline step "ResourceLimitExceeded" | Missing SageMaker instance quota (step 2). |
+| Auto deploy never starts after approval | Check: `auto_deploy_on_approval = true` applied, the token has Contents: write, the workflow file is on the default branch (`repository_dispatch` only runs from there), and the EventBridge rule `driftguard-<env>-model-approved` shows invocations. |
+| Endpoint answers 422 "trained on ... only" | The data type is not in the model's contract (time series is not in the dataset). Add data and retrain. |
+| Endpoint answers 502 "may have been cut off" | The adapter was trained with a low `MAX_NEW_TOKENS`; the serving floor is 1200. If it persists, retrain with the updated notebook. |
 | `Evaluate` fails to load the model | Training did not save an adapter. Open the `Train` step logs. |
 | `CT` stops with "No curated data" | Upload your examples to `ct/curated/` (step 11.3). |
 | Reports disappear after a deploy | Expected, jobs are in memory. Export the PDF, or deploy at quiet times. |

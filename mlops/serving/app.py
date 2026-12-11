@@ -53,12 +53,17 @@ def invocations(payload: dict):
     except Exception as e:
         raise HTTPException(422, f"invalid input: {str(e)[:200]}")
     from driftguard_mlops.predict import generate_one
+    from driftguard_mlops.runtime import UnsupportedModality, check_modality
+    try:
+        check_modality(STATE["tok"].dg_meta, inp.dataset_type)
+    except UnsupportedModality as e:
+        raise HTTPException(422, str(e))
     t0 = time.time()
     with LOCK:
         raw = generate_one(STATE["model"], STATE["tok"], payload)
     parsed = extract_json(raw)
     if parsed is None:
-        raise HTTPException(502, "model did not return JSON")
+        raise HTTPException(502, "model did not return JSON (the answer may have been cut off)")
     try:
         out = InterpreterOutput.model_validate(parsed)
     except Exception:

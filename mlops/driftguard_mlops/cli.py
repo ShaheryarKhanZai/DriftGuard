@@ -5,6 +5,7 @@
   python -m driftguard_mlops.cli train         [--train F --validation F --model-dir M] [--dry-run]
   python -m driftguard_mlops.cli eval-model    --test F --model-dir M --out-dir O
   python -m driftguard_mlops.cli register      --evaluation E --model-uri U --registry sagemaker
+  python -m driftguard_mlops.cli register-adapter --adapter adapter.zip --s3-prefix s3://B/ct/adapters --inference-image IMG
   python -m driftguard_mlops.cli monitor ...   |  local-pipeline ...
 """
 import argparse
@@ -40,6 +41,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("register"); p.add_argument("--evaluation", required=True); p.add_argument("--model-uri", required=True)
     p.add_argument("--registry", default="local"); p.add_argument("--registry-root", default="registry"); p.add_argument("--inference-image", default="")
     p.add_argument("--metrics-s3-uri", default=""); p.add_argument("--git-sha", default=os.getenv("GIT_SHA", "")); p.add_argument("--region")
+    p = sub.add_parser("register-adapter"); p.add_argument("--adapter", required=True, help="adapter.zip / folder / s3:// URI of the zip"); p.add_argument("--s3-prefix", required=True)
+    p.add_argument("--inference-image", default=os.getenv("SERVING_IMAGE_URI", "")); p.add_argument("--metrics-json"); p.add_argument("--git-sha", default=os.getenv("GIT_SHA", "")); p.add_argument("--region")
     sub.add_parser("monitor", add_help=False); sub.add_parser("local-pipeline", add_help=False); sub.add_parser("build-dataset", add_help=False)
 
     if argv and argv[0] in ("monitor", "local-pipeline", "build-dataset"):
@@ -89,6 +92,19 @@ def main(argv=None) -> int:
         pid = step_register(reg, a.model_uri, a.evaluation, cfg["training"], {"git_sha": a.git_sha}, **kw)
         print(json.dumps({"registered": pid}))
         return 0 if pid else 3
+    if a.cmd == "register-adapter":
+        import boto3
+        from .register_adapter import AdapterError, register_adapter
+        from .registry import SageMakerRegistry
+        region = a.region or os.getenv("AWS_REGION")
+        metrics = json.loads(open(a.metrics_json, encoding="utf-8").read()) if a.metrics_json else {}
+        try:
+            res = register_adapter(a.adapter, a.s3_prefix, a.inference_image, SageMakerRegistry(cfg["model_package_group"], region), boto3.client("s3", region_name=region), metrics, a.git_sha)
+        except AdapterError as e:
+            print(f"REGISTER FAILED: {e}", file=sys.stderr)
+            return 3
+        print(json.dumps(res, indent=2))
+        return 0
     return 1
 
 
