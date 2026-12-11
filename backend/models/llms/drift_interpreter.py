@@ -252,8 +252,10 @@ def load_model() -> Dict[str, Any]:
             from peft import PeftModel
             from transformers import AutoModelForCausalLM, AutoTokenizer
         except ImportError as e:
-            raise RuntimeError(f"Local interpreter needs extra packages ({e.name} is missing). Run: pip install -r requirements-llm.txt")
-        try:
+            raise RuntimeError(
+                f"LLM import failed: {e!s}. "
+                f"Missing module: {e.name!r}"
+            ) from e
             device = _pick_device()
             if device == "cuda":
                 dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
