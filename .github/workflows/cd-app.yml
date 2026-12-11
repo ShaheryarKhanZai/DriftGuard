@@ -102,7 +102,10 @@ jobs:
           context: backend
           push: true
           tags: ${{ steps.ecr.outputs.registry }}/driftguard/backend:${{ needs.prepare.outputs.sha }}
-          build-args: APP_VERSION=${{ needs.prepare.outputs.sha }}
+
+          build-args: |
+            APP_VERSION=${{ needs.prepare.outputs.sha }}
+            INSTALL_LLM=true
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
           provenance: false
