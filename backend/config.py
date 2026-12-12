@@ -22,6 +22,8 @@ class Settings:
         self.max_llm_features = int(os.getenv("MAX_LLM_FEATURES", "50"))
         # Mock responses are for UI development only and are OFF by default.
         self.enable_mock_results = _bool("ENABLE_MOCK_RESULTS", False)
+        # If the LLM interpreter is missing or fails, show a rule-based (if/else) interpretation instead of nothing.
+        self.rule_based_fallback = _bool("RULE_BASED_FALLBACK", True)
         # Continuous-training data loop (see docs/MLOPS.md). Feedback is stored when a user clicks it.
         # Interpretation records (numeric drift summary + model output) are stored only if COLLECT_TRAINING_DATA=true.
         self.feedback_dir = Path(os.getenv("FEEDBACK_DIR", str(BASE_DIR / "feedback")))

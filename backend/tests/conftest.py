@@ -23,6 +23,7 @@ CSV = "a,b,c\n" + "\n".join(f"{i},{i*2},x{i%3}" for i in range(60)) + "\n"
 def _env(monkeypatch, tmp_path):
     monkeypatch.setenv("GENERATED_DIR", str(tmp_path / "generated"))
     monkeypatch.delenv("ENABLE_MOCK_RESULTS", raising=False)
+    monkeypatch.setenv("RULE_BASED_FALLBACK", "false")   # existing tests expect the raw LLM status; test_rule_fallback.py turns it on
     for name in ("INTERPRETER_ENDPOINT_NAME", "INTERPRETER_URL", "INTERPRETER_ADAPTER_DIR"):
         monkeypatch.delenv(name, raising=False)
 

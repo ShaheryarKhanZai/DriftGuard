@@ -84,7 +84,29 @@ def llm_available() -> bool:
     )
     return has_weights and has_config
 def run_llm(llm_input: Dict[str, Any], settings: Settings) -> Dict[str, Any]:
-    """Returns {status, message, interpretation}. status: ok | unavailable | invalid_response | failed."""
+    """Returns {status, message, interpretation}. status: ok | unavailable | invalid_response | failed.
+
+    If the LLM does not give a valid answer and settings.rule_based_fallback is on, a rule-based interpretation is
+    returned instead with status "ok", source "rule_based" and llm_status holding what went wrong with the LLM.
+    """
+    result = _run_llm_only(llm_input, settings)
+    if result["status"] == "ok" or not getattr(settings, "rule_based_fallback", False):
+        return result
+    try:
+        from services.rule_based_interpreter import rule_based_interpretation
+        interp = LLMInterpretation.model_validate(rule_based_interpretation(llm_input, result["message"])).model_dump()
+    except Exception as e:   # the fallback must never break the job
+        return {**result, "message": f"{result['message']} (rule-based fallback also failed: {type(e).__name__}: {e})"}
+    return {
+        "status": "ok",
+        "source": "rule_based",
+        "llm_status": result["status"],
+        "message": f"AI interpreter not used ({result['status']}): {result['message']} Showing rule-based summary instead.",
+        "interpretation": interp,
+    }
+
+
+def _run_llm_only(llm_input: Dict[str, Any], settings: Settings) -> Dict[str, Any]:
     if not llm_available():
         if settings.enable_mock_results:
             from services.mock_data import mock_llm

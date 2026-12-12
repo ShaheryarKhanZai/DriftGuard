@@ -158,13 +158,15 @@ def run_job(job_id: str, dataset_type: str, workdir: str, sources: Dict[str, str
         llm_input = build_llm_input(dataset_type, validation, drift, s)
         _set(job_id, _llm_input=llm_input)
         llm = run_llm(llm_input, s)
-        if s.collect_training_data and llm["status"] == "ok":
+        if s.collect_training_data and llm["status"] == "ok" and llm.get("source") != "rule_based":   # never train on rule output
             try:
                 feedback_service.store("interpretations", {"job_id": job_id, "dataset_type": dataset_type, "llm_input": llm_input,
                                                            "interpretation": llm["interpretation"], "app_version": s.app_version}, s)
             except Exception:
                 log.warning("could not store interpretation record", exc_info=True)
-        if llm["status"] == "ok":
+        if llm["status"] == "ok" and llm.get("source") == "rule_based":
+            _stage(job_id, "llm", "done", "Rule-based summary used (AI interpreter unavailable)")
+        elif llm["status"] == "ok":
             _stage(job_id, "llm", "done")
         else:
             _stage(job_id, "llm", "skipped", llm["message"])
@@ -209,6 +211,8 @@ def build_report(job_id, dataset_type, files, validation, drift, llm) -> Dict[st
     warnings += drift.get("warnings", [])
     limitations = []
     if llm["status"] == "ok":
+        if llm.get("source") == "rule_based":
+            warnings.append(f"LLM interpretation not used: {llm['message']}")
         limitations += llm["interpretation"].get("limitations", [])
     else:
         warnings.append(f"LLM interpretation not available: {llm['message']}")
