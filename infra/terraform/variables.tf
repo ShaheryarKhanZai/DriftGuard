@@ -10,6 +10,12 @@ variable "environment" {
     error_message = "environment must be staging or production."
   }
 }
+
+variable "github_oidc_repo" {
+  description = "Immutable GitHub repository identity used in OIDC subject claims."
+  type        = string
+}
+
 variable "aws_region" {
   type    = string
   default = "us-east-1"

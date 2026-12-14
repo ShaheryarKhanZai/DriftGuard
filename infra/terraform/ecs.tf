@@ -71,6 +71,12 @@ resource "aws_ecs_task_definition" "frontend" {
   container_definitions = jsonencode([{
     name         = "frontend"
     image        = "${local.ecr_urls["frontend"]}:${var.bootstrap_image_tag}"
+    environment = [
+      {
+        name  = "BACKEND_URL"
+        value = "http://127.0.0.1:8000"
+      }
+    ]
     essential    = true
     portMappings = [{ containerPort = 80, protocol = "tcp" }]
     logConfiguration = {

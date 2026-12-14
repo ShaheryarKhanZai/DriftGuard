@@ -8,6 +8,7 @@ backend_memory              = 16384
 frontend_desired_count      = 2
 single_nat_gateway          = false
 collect_training_data       = true # only if your users agreed; see docs/SECURITY.md
+github_oidc_repo = "ShaheryarKhanZai@98596168/DriftGuard@1488838388"
 # certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
 # alert_email              = "you@example.com"
 # interpreter_endpoint_name = "driftguard-interpreter"

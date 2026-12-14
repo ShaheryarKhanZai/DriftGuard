@@ -27,9 +27,9 @@ data "aws_iam_policy_document" "gha_trust" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values = [
-        "repo:${var.github_repo}:environment:${var.environment}",
-        "repo:${var.github_repo}:environment:model-approval-${var.environment}",
-        "repo:${var.github_repo}:environment:model-deploy-${var.environment}",
+        "repo:ShaheryarKhanZai@98596168/DriftGuard@1488838388:environment:staging",
+        "repo:ShaheryarKhanZai@98596168/DriftGuard@1488838388:environment:model-approval-staging",
+        "repo:ShaheryarKhanZai@98596168/DriftGuard@1488838388:environment:model-deploy-staging",
       ]
     }
   }
@@ -120,7 +120,7 @@ data "aws_iam_policy_document" "gha_terraform_trust" {
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:environment:infra-${var.environment}"]
+      values   = ["repo:${var.github_oidc_repo}:environment:infra-${var.environment}"]
     }
   }
 }

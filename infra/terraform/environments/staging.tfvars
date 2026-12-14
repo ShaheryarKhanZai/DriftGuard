@@ -8,6 +8,7 @@ backend_memory              = 8192
 frontend_desired_count      = 1
 single_nat_gateway          = true
 collect_training_data       = false
+github_oidc_repo = "ShaheryarKhanZai@98596168/DriftGuard@1488838388"
 # certificate_arn          = "arn:aws:acm:us-east-1:123456789012:certificate/..."
 # alert_email              = "you@example.com"
 
